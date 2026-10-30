@@ -58,6 +58,7 @@ typedef struct {
     char *lang;       /* "auto" | "ru" | "en" */
     int mode;
     char *region;     /* "" (off) | "ru" | "ir" | "cn": that country's sites go direct */
+    char *direct_sites; /* user's own domains/IPs that bypass the VPN, one per line */
     gboolean auto_skip_region; /* "auto" never picks servers inside that country */
     int port;
     int api_port;
@@ -83,6 +84,7 @@ char *wl_config_dir(void);
 char *wl_cache_dir(void);
 void settings_load(void);
 void settings_save(void);
+GPtrArray *wl_direct_list(const char *text); /* normalized direct-list entries, free with g_ptr_array_unref */
 char *fmt_bytes(gint64 b);
 char *flag_emoji(const char *cc);
 char *cc_from_flag(const char *text);

@@ -191,6 +191,14 @@ static void add_str_array(JsonBuilder *b, const char *name, const char *const *v
     json_builder_end_array(b);
 }
 
+/* GPtrArray -> NULL-terminated strv (points into the array's data) */
+static const char **carr(const GPtrArray *a)
+{
+    const char **v = g_new0(const char *, a->len + 1);
+    for (guint i = 0; i < a->len; i++) v[i] = a->pdata[i];
+    return v;
+}
+
 /* the GObject type system can be broken (seen once right after boot:
  * every constructor returns NULL): report it instead of crashing */
 static void json_backend_error(GError **err)
@@ -214,6 +222,24 @@ static char *build_config(Profile *p, GError **err)
     g_autofree char *geosite = rg ? rules_path(rg->geosite) : NULL;
     gboolean bypass = rg != NULL;
     gboolean tun = S.mode == MODE_TUN;
+
+    /* user's own direct list: domains and IP CIDRs, both go direct */
+    g_autoptr(GPtrArray) cd = g_ptr_array_new_full(8, g_free);   /* domains */
+    g_autoptr(GPtrArray) ci = g_ptr_array_new_full(8, g_free);   /* ip_cidr */
+    {
+        g_autoptr(GPtrArray) sites = wl_direct_list(S.direct_sites);
+        for (guint i = 0; i < sites->len; i++) {
+            const char *e = sites->pdata[i];
+            if (strchr(e, '/'))
+                g_ptr_array_add(ci, g_strdup(e));
+            else if (g_hostname_is_ip_address(e))
+                g_ptr_array_add(ci, g_strdup_printf("%s/%d", e, strchr(e, ':') ? 128 : 32));
+            else
+                g_ptr_array_add(cd, g_strdup(e));
+        }
+    }
+    g_autofree const char **doms = carr(cd);
+    g_autofree const char **cidrs = carr(ci);
 
     const char *sel = S.selected && *S.selected ? S.selected : "auto";
     if (strcmp(sel, "auto") && !profile_find_server(p, sel)) sel = "auto";
@@ -254,6 +280,12 @@ static char *build_config(Profile *p, GError **err)
     json_builder_end_array(b);
     json_builder_set_member_name(b, "rules");
     json_builder_begin_array(b);
+    if (cd->len) {
+        json_builder_begin_object(b);
+        add_str_array(b, "domain_suffix", doms);
+        json_builder_set_member_name(b, "server"); json_builder_add_string_value(b, "local");
+        json_builder_end_object(b);
+    }
     if (bypass) {
         json_builder_begin_object(b);
         add_str_array(b, "domain_suffix", rg->suffix);
@@ -372,6 +404,18 @@ static char *build_config(Profile *p, GError **err)
       json_builder_set_member_name(b, "ip_is_private"); json_builder_add_boolean_value(b, TRUE);
       json_builder_set_member_name(b, "outbound"); json_builder_add_string_value(b, "direct");
       json_builder_end_object(b);
+    if (cd->len) {
+      json_builder_begin_object(b);
+      add_str_array(b, "domain_suffix", doms);
+      json_builder_set_member_name(b, "outbound"); json_builder_add_string_value(b, "direct");
+      json_builder_end_object(b);
+    }
+    if (ci->len) {
+      json_builder_begin_object(b);
+      add_str_array(b, "ip_cidr", cidrs);
+      json_builder_set_member_name(b, "outbound"); json_builder_add_string_value(b, "direct");
+      json_builder_end_object(b);
+    }
     if (bypass) {
       json_builder_begin_object(b);
       add_str_array(b, "domain_suffix", rg->suffix);

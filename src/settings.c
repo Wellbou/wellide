@@ -94,6 +94,7 @@ void settings_load(void)
     else
         S.region = g_strdup(default_region());
     S.auto_skip_region = kf_bool(kf, "auto_skip_region", TRUE);
+    S.direct_sites = kf_str(kf, "direct_sites", "");
     S.port = CLAMP(kf_int(kf, "port", 12400), 1024, 65535);
     S.api_port = CLAMP(kf_int(kf, "api_port", 12409), 1024, 65535);
     S.autoconnect = kf_bool(kf, "autoconnect", FALSE);
@@ -121,6 +122,7 @@ void settings_save(void)
     g_key_file_set_integer(kf, "main", "mode", S.mode);
     g_key_file_set_string(kf, "main", "region", S.region);
     g_key_file_set_boolean(kf, "main", "auto_skip_region", S.auto_skip_region);
+    g_key_file_set_string(kf, "main", "direct_sites", S.direct_sites ? S.direct_sites : "");
     g_key_file_set_integer(kf, "main", "port", S.port);
     g_key_file_set_integer(kf, "main", "api_port", S.api_port);
     g_key_file_set_boolean(kf, "main", "autoconnect", S.autoconnect);
@@ -137,6 +139,94 @@ void settings_save(void)
 
     g_autofree char *p = ini_path();
     g_key_file_save_to_file(kf, p, NULL);
+}
+
+/* ---------- custom direct-sites list ----------
+ * Free-form text (usually one entry per line) -> normalized entries:
+ * URLs lose their scheme, path and port, "www." is dropped, domains are
+ * lowercased, bare IPs stay, "ip/prefix" pairs pass through. Entries
+ * that don't look like a domain or an IP are dropped. */
+
+static gboolean valid_domain(const char *s)
+{
+    size_t len = strlen(s);
+    if (len < 3 || len > 253 || !strchr(s, '.')) return FALSE;
+    if (s[0] == '.' || s[len - 1] == '.') return FALSE;
+    char **labels = g_strsplit(s, ".", -1);
+    gboolean ok = TRUE;
+    for (int i = 0; ok && labels[i]; i++) {
+        const char *l = labels[i];
+        size_t n = strlen(l);
+        if (n == 0 || n > 63 || l[0] == '-' || l[n - 1] == '-') { ok = FALSE; break; }
+        for (size_t j = 0; l[j]; j++)
+            if (!g_ascii_isalnum(l[j]) && l[j] != '-') { ok = FALSE; break; }
+    }
+    g_strfreev(labels);
+    return ok;
+}
+
+static char *norm_site(const char *raw)
+{
+    if (!raw) return NULL;
+    g_autofree char *s = g_strdup(raw);
+    g_strstrip(s);
+    char *host = s;
+    if (!*host) return NULL;
+
+    char *scheme = strstr(host, "://");
+    if (scheme) host = scheme + 3;
+
+    /* "1.2.3.0/24" passes through as a CIDR */
+    char *slash = strchr(host, '/');
+    if (slash) {
+        *slash = '\0';
+        const char *pfx = slash + 1;
+        int pfx_v = atoi(pfx);
+        gboolean digits = *pfx && strlen(pfx) <= 3;
+        for (const char *c = pfx; digits && *c; c++)
+            if (!g_ascii_isdigit(*c)) digits = FALSE;
+        int pfx_max = strchr(host, ':') ? 128 : 32;
+        if (digits && pfx_v >= 0 && pfx_v <= pfx_max && g_hostname_is_ip_address(host)) {
+            g_autofree char *ip = g_ascii_strdown(host, -1);
+            return g_strdup_printf("%s/%s", ip, pfx);
+        }
+        /* otherwise the slash starts a URL path: drop it below */
+    }
+
+    if (!g_hostname_is_ip_address(host)) {       /* port; IPv6 uses colons */
+        char *colon = strrchr(host, ':');
+        if (colon) *colon = '\0';
+    }
+    while (*host == '.') host++;
+    for (char *e = host + strlen(host) - 1; e >= host && *e == '.'; e--) *e = '\0';
+
+    if (g_hostname_is_ip_address(host)) return g_ascii_strdown(host, -1);
+    if (g_str_has_prefix(host, "www.")) host += 4;
+    char *lc = g_ascii_strdown(host, -1);
+    if (lc && !g_str_is_ascii(lc)) {          /* IDN: сайт.рф -> xn--… */
+        char *idn = g_hostname_to_ascii(lc);
+        g_free(lc);
+        lc = idn;
+    }
+    if (!lc || !valid_domain(lc)) { g_free(lc); return NULL; }
+    return lc;
+}
+
+GPtrArray *wl_direct_list(const char *text)
+{
+    GPtrArray *a = g_ptr_array_new_full(8, g_free);
+    if (!text || !*text) return a;
+    g_autoptr(GHashTable) seen = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    char **parts = g_strsplit_set(text, " \t\r\n,;", -1);
+    for (int i = 0; parts[i]; i++) {
+        char *e = norm_site(parts[i]);
+        if (!e || g_hash_table_contains(seen, e)) { g_free(e); continue; }
+        g_hash_table_add(seen, g_strdup(e));
+        g_ptr_array_add(a, e);
+        if (a->len >= 1000) break;   /* keep the generated config sane */
+    }
+    g_strfreev(parts);
+    return a;
 }
 
 char *fmt_bytes(gint64 b)

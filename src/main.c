@@ -34,7 +34,7 @@ static GtkWidget *pr_list, *pr_entry, *pr_add;
 static GtkTextBuffer *log_buf;
 static int log_lines;
 /* settings */
-static GtkWidget *st_tun_btn, *st_tun_lbl, *st_themes;
+static GtkWidget *st_tun_btn, *st_tun_lbl, *st_themes, *st_sites_btn;
 
 static gboolean quitting;
 static guint ping_timer;
@@ -961,6 +961,94 @@ static void on_update_rules(GtkButton *b, gpointer ud)
     ui_toast(N_("Правила обновляются в фоне", "Rules are updating in the background"));
 }
 
+/* ---------- custom direct-sites list ---------- */
+
+static const char *sites_word(int n)
+{
+    if (!WL_RU) return n == 1 ? "site" : "sites";
+    int a = n % 10, b = n % 100;
+    if (a == 1 && b != 11) return "сайт";
+    if (a >= 2 && a <= 4 && (b < 10 || b >= 20)) return "сайта";
+    return "сайтов";
+}
+
+static void refresh_sites_btn(void)
+{
+    if (!st_sites_btn) return;
+    g_autoptr(GPtrArray) a = wl_direct_list(S.direct_sites);
+    g_autofree char *t = a->len
+        ? g_strdup_printf(N_("Изменить — %d…", "Edit — %d…"), a->len)
+        : g_strdup(N_("Изменить…", "Edit…"));
+    gtk_button_set_label(GTK_BUTTON(st_sites_btn), t);
+}
+
+static void on_edit_sites(GtkButton *b, gpointer ud)
+{
+    GtkWidget *d = gtk_dialog_new_with_buttons(
+        N_("Свои сайты — мимо VPN", "Custom sites — bypass the VPN"),
+        GTK_WINDOW(win), GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
+        N_("Отмена", "Cancel"), GTK_RESPONSE_CANCEL,
+        N_("Сохранить", "Save"), GTK_RESPONSE_OK, NULL);
+    gtk_dialog_set_default_response(GTK_DIALOG(d), GTK_RESPONSE_OK);
+    GtkWidget *content = gtk_dialog_get_content_area(GTK_DIALOG(d));
+    gtk_container_set_border_width(GTK_CONTAINER(content), 12);
+    gtk_box_set_spacing(GTK_BOX(content), 8);
+    GtkWidget *hint = label(N_("По одному сайту в строке. «example.com» покрывает и поддомены; "
+                               "можно IP и подсеть: 1.2.3.4, 10.0.0.0/8. Ссылки вставлять целиком — "
+                               "лишнее отбросится.",
+                               "One site per line. “example.com” covers its subdomains too; "
+                               "an IP or subnet works as well: 1.2.3.4, 10.0.0.0/8. Pasting whole "
+                               "links is fine — the extra parts are dropped."), "dim");
+    gtk_label_set_line_wrap(GTK_LABEL(hint), TRUE);
+    gtk_label_set_max_width_chars(GTK_LABEL(hint), 56);
+    gtk_box_pack_start(GTK_BOX(content), hint, FALSE, FALSE, 0);
+
+    GtkWidget *sw = gtk_scrolled_window_new(NULL, NULL);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(sw), GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
+    gtk_widget_set_size_request(sw, 480, 300);
+    GtkWidget *tv = gtk_text_view_new();
+    gtk_text_view_set_monospace(GTK_TEXT_VIEW(tv), TRUE);
+    gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(tv), GTK_WRAP_NONE);
+    gtk_text_view_set_left_margin(GTK_TEXT_VIEW(tv), 8);
+    gtk_text_view_set_top_margin(GTK_TEXT_VIEW(tv), 6);
+    add_class(tv, "mono");
+    GtkTextBuffer *buf = gtk_text_view_get_buffer(GTK_TEXT_VIEW(tv));
+    gtk_text_buffer_set_text(buf, S.direct_sites ? S.direct_sites : "", -1);
+    gtk_container_add(GTK_CONTAINER(sw), tv);
+    gtk_box_pack_start(GTK_BOX(content), sw, TRUE, TRUE, 0);
+    gtk_widget_show_all(content);
+
+    if (gtk_dialog_run(GTK_DIALOG(d)) == GTK_RESPONSE_OK) {
+        GtkTextIter a, z;
+        gtk_text_buffer_get_bounds(buf, &a, &z);
+        g_autofree char *txt = gtk_text_buffer_get_text(buf, &a, &z, FALSE);
+        g_autoptr(GPtrArray) list = wl_direct_list(txt);
+        GString *joined = g_string_new(NULL);
+        for (guint i = 0; i < list->len; i++) {
+            if (i) g_string_append_c(joined, '\n');
+            g_string_append(joined, list->pdata[i]);
+        }
+        g_autofree char *norm = g_string_free(joined, FALSE);
+        if (g_strcmp0(norm, S.direct_sites ? S.direct_sites : "")) {
+            g_free(S.direct_sites);
+            S.direct_sites = g_strdup(norm);
+            settings_save();
+            core_restart();
+        }
+        if (!list->len)
+            ui_toast(N_("Список пуст — все сайты идут через VPN", "The list is empty — everything goes via the VPN"));
+        else if (core_state() == ST_ON)
+            ui_toast(N_("Ядро перезапускается", "Restarting the core"));
+        else {
+            g_autofree char *m = g_strdup_printf("%d %s — %s", list->len, sites_word(list->len),
+                                                 N_("применится при подключении", "applies on next connect"));
+            ui_toast(m);
+        }
+    }
+    gtk_widget_destroy(d);
+    refresh_sites_btn();
+}
+
 static GtkWidget *setting_row(const char *title, const char *hint, GtkWidget *ctl)
 {
     GtkWidget *h = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
@@ -1154,6 +1242,12 @@ static GtkWidget *page_settings(void)
     gtk_box_pack_start(GTK_BOX(c), setting_row(N_("«Авто» не выбирает серверы этой страны", "“Auto” skips servers in that country"),
         N_("Такие серверы не помогают с гео-блокировками (ChatGPT и т.п.).", "They don't help with geo-blocked services."),
         sw_for(&S.auto_skip_region)), FALSE, FALSE, 0);
+    st_sites_btn = btn(N_("Изменить…", "Edit…"), "flat-btn", G_CALLBACK(on_edit_sites), NULL);
+    refresh_sites_btn();
+    gtk_box_pack_start(GTK_BOX(c), setting_row(N_("Свои сайты мимо VPN", "Custom sites bypass the VPN"),
+        N_("Домены и IP из вашего списка идут без VPN — банк, рабочий портал, что угодно.",
+           "Domains and IPs from your own list skip the VPN — a bank, a work portal, anything."),
+        st_sites_btn), FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(box), c, FALSE, FALSE, 0);
 
     /* behaviour */

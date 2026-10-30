@@ -38,7 +38,6 @@ typedef struct {
     gboolean separator;
     int delay;        /* -1 unknown, -2 testing, 0 failed, >0 ms */
     gboolean delay_tcp;
-    GtkWidget *delay_label; /* UI only, not owned */
 } Server;
 
 typedef struct {

@@ -284,7 +284,20 @@ void ui_on_delay(const char *tag, int ms, gboolean tcp)
     if (!s) return;
     s->delay = ms;
     s->delay_tcp = tcp;
-    if (s->delay_label) set_delay_label(s->delay_label, ms);
+    /* the delay label lives in the row's object data, never in the Server:
+     * servers are freed on profile updates before the rows are destroyed,
+     * and a back-pointer would be written after the free */
+    if (!p_list) return;
+    GList *rows = gtk_container_get_children(GTK_CONTAINER(p_list));
+    for (GList *l = rows; l; l = l->next) {
+        const char *t = g_object_get_data(l->data, "tag");
+        if (t && !strcmp(t, tag)) {
+            GtkWidget *d = g_object_get_data(l->data, "delay_lbl");
+            if (d) set_delay_label(d, ms);
+            break;
+        }
+    }
+    g_list_free(rows);
 }
 
 void ui_on_ip(const char *ip, const char *cc)
@@ -482,8 +495,9 @@ static void on_ping_all(GtkButton *b, gpointer ud) { schedule_ping(0); }
 
 static void on_ping_one(GtkButton *b, gpointer ud)
 {
-    Server *s = profile_find_server(profile_active(), ud);
-    if (!s) return;
+    const char *tag = g_object_get_data(G_OBJECT(b), "tag");
+    Server *s = profile_find_server(profile_active(), tag);
+    if (!s || !tag) return;
     ui_on_delay(s->tag, -2, FALSE);
     core_test_delay(s->tag);
 }
@@ -524,11 +538,11 @@ static GtkWidget *server_row(const char *tag, const char *name, const char *sub,
         GtkWidget *d = gtk_label_new("");
         gtk_widget_set_size_request(d, 70, -1);
         gtk_label_set_xalign(GTK_LABEL(d), 1);
-        s->delay_label = d;
         set_delay_label(d, s->delay);
-        g_signal_connect_swapped(d, "destroy", G_CALLBACK(g_nullify_pointer), &s->delay_label);
+        g_object_set_data(G_OBJECT(row), "delay_lbl", d);
         gtk_box_pack_start(GTK_BOX(h), d, FALSE, FALSE, 0);
-        GtkWidget *pb = btn("⟳", "flat-btn", G_CALLBACK(on_ping_one), s->tag);
+        GtkWidget *pb = btn("⟳", "flat-btn", G_CALLBACK(on_ping_one), NULL);
+        g_object_set_data_full(G_OBJECT(pb), "tag", g_strdup(s->tag), g_free);
         add_class(pb, "icon-btn");
         gtk_widget_set_tooltip_text(pb, N_("Проверить пинг", "Test ping"));
         gtk_box_pack_start(GTK_BOX(h), pb, FALSE, FALSE, 0);

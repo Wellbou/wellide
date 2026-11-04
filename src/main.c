@@ -203,7 +203,11 @@ static void tray_update(void)
 
 void ui_on_state(CoreState st, const char *error)
 {
-    if (quitting && st == ST_OFF) { g_application_quit(G_APPLICATION(app)); return; }
+    if (quitting && st == ST_OFF) {
+        /* let queued proxy commands finish before the process is gone */
+        if (sysproxy_pending()) return;   /* quit_when_flushed() will close it */
+        g_application_quit(G_APPLICATION(app)); return;
+    }
     const char *txt = st == ST_ON       ? N_("Подключено", "Connected")
                     : st == ST_STARTING ? N_("Подключение…", "Connecting…")
                     : st == ST_STOPPING ? N_("Отключение…", "Disconnecting…")
@@ -1395,11 +1399,30 @@ static gboolean on_delete(GtkWidget *w, GdkEvent *e, gpointer ud)
     return FALSE;
 }
 
+static gboolean hard_quit(gpointer ud)
+{
+    /* last resort: even a core stuck in D-state must not keep the app alive */
+    g_application_quit(G_APPLICATION(app));
+    return G_SOURCE_REMOVE;
+}
+
+static gboolean quit_when_flushed(gpointer ud)
+{
+    if (core_state() == ST_OFF && !sysproxy_pending()) {
+        g_application_quit(G_APPLICATION(app));
+        return G_SOURCE_REMOVE;
+    }
+    return G_SOURCE_CONTINUE;
+}
+
 static void do_quit(void)
 {
+    if (quitting) return;
     if (core_state() == ST_OFF) { g_application_quit(G_APPLICATION(app)); return; }
     quitting = TRUE;
     core_stop();
+    g_timeout_add_seconds(8, hard_quit, NULL);
+    g_timeout_add(300, quit_when_flushed, NULL);
 }
 
 #ifdef HAVE_APPINDICATOR

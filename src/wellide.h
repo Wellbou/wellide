@@ -126,6 +126,7 @@ void tun_setup_async(void);
 /* sysproxy.c */
 void sysproxy_enable(int port);
 void sysproxy_disable(void);
+gboolean sysproxy_pending(void);
 
 /* theme.c — see the header comment there for the custom theme format */
 typedef enum {

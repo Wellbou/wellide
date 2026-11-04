@@ -59,26 +59,78 @@ void sysproxy_disable(void)
 
 #else /* ---------- Linux: KDE + GNOME ---------- */
 
+/* Helper processes (kwriteconfig6, dbus-send) run through a sequential
+ * async queue. The old g_spawn_sync calls blocked the UI thread: when the
+ * session bus was busy the app froze mid-disconnect, the 4-second kill
+ * timer never fired and the only way out was pkill. */
+static GQueue cmd_q = G_QUEUE_INIT;
+static gboolean cmd_busy;
+
+static void cmd_pump(void);
+
+static void on_cmd_done(GObject *src, GAsyncResult *res, gpointer ud)
+{
+    g_subprocess_wait_finish(G_SUBPROCESS(src), res, NULL);
+    g_object_unref(src);
+    g_strfreev(ud);
+    cmd_busy = FALSE;
+    cmd_pump();
+}
+
+static void cmd_pump(void)
+{
+    if (cmd_busy || g_queue_is_empty(&cmd_q)) return;
+    char **argv = g_queue_pop_head(&cmd_q);
+    GError *e = NULL;
+    GSubprocess *p = g_subprocess_newv((const char *const *)argv,
+        G_SUBPROCESS_FLAGS_STDOUT_SILENCE | G_SUBPROCESS_FLAGS_STDERR_SILENCE, &e);
+    if (p) {
+        cmd_busy = TRUE;
+        g_subprocess_wait_async(p, NULL, on_cmd_done, argv);
+    } else {
+        g_error_free(e);
+        g_strfreev(argv);
+        cmd_pump();
+    }
+}
+
 static void run(const char *const *argv)
 {
     g_autofree char *bin = g_find_program_in_path(argv[0]);
     if (!bin) return;
-    g_spawn_sync(NULL, (char **)argv, NULL, G_SPAWN_SEARCH_PATH |
-                 G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
-                 NULL, NULL, NULL, NULL, NULL, NULL);
+    g_queue_push_tail(&cmd_q, g_strdupv((char **)argv));
+    cmd_pump();
 }
 
-static char *capture(const char *const *argv)
+gboolean sysproxy_pending(void)
 {
-    g_autofree char *bin = g_find_program_in_path(argv[0]);
-    if (!bin) return NULL;
-    char *out = NULL;
-    if (!g_spawn_sync(NULL, (char **)argv, NULL, G_SPAWN_SEARCH_PATH | G_SPAWN_STDERR_TO_DEV_NULL,
-                      NULL, NULL, &out, NULL, NULL, NULL)) return NULL;
-    return out ? g_strstrip(out) : NULL;
+    return cmd_busy || !g_queue_is_empty(&cmd_q);
+}
+
+/* GNOME: read and write through GSettings in-process; dconf applies the
+ * write on its own thread. No gsettings(1) spawn, nothing can hang. */
+static GSettings *gnome_open(const char *schema)
+{
+    GSettingsSchemaSource *src = g_settings_schema_source_get_default();
+    if (!src) return NULL;
+    g_autoptr(GSettingsSchema) sc = g_settings_schema_source_lookup(src, schema, TRUE);
+    return sc ? g_settings_new(schema) : NULL;
+}
+
+static char *gnome_mode(void)
+{
+    g_autoptr(GSettings) m = gnome_open("org.gnome.system.proxy");
+    return m ? g_settings_get_string(m, "mode") : NULL;
+}
+
+static void gnome_set_mode(const char *mode)
+{
+    g_autoptr(GSettings) m = gnome_open("org.gnome.system.proxy");
+    if (m) g_settings_set_string(m, "mode", mode);
 }
 
 static void watch_start(int port);
+static char *kde_proxy_type(void);
 
 static void kde_notify(void)
 {
@@ -95,15 +147,12 @@ static void kde_set(const char *key, const char *val)
 void sysproxy_enable(int port)
 {
     if (!S.sysproxy_set) {
-        g_autofree char *kt = capture((const char *const[]){ "kreadconfig6", "--file", "kioslaverc",
-            "--group", "Proxy Settings", "--key", "ProxyType", NULL });
-        g_autofree char *gm = capture((const char *const[]){ "gsettings", "get",
-            "org.gnome.system.proxy", "mode", NULL });
+        g_autofree char *kt = kde_proxy_type();
+        g_autofree char *gm = gnome_mode();
         g_free(S.kde_prev_type);
         S.kde_prev_type = g_strdup(kt && *kt ? kt : "0");
         g_free(S.gnome_prev_mode);
-        S.gnome_prev_mode = g_strdup(gm && *gm ? gm : "'none'");
-        g_strdelimit(S.gnome_prev_mode, "'", ' ');
+        S.gnome_prev_mode = g_strdup(gm && *gm ? gm : "none");
         g_strstrip(S.gnome_prev_mode);
     }
 
@@ -117,14 +166,16 @@ void sysproxy_enable(int port)
     kde_set("ProxyType", "1");
     kde_notify();
 
-    g_autofree char *ps = g_strdup_printf("%d", port);
     const char *schemes[] = { "http", "https", "socks" };
     for (int i = 0; i < 3; i++) {
         g_autofree char *schema = g_strdup_printf("org.gnome.system.proxy.%s", schemes[i]);
-        run((const char *const[]){ "gsettings", "set", schema, "host", "127.0.0.1", NULL });
-        run((const char *const[]){ "gsettings", "set", schema, "port", ps, NULL });
+        g_autoptr(GSettings) s = gnome_open(schema);
+        if (s) {
+            g_settings_set_string(s, "host", "127.0.0.1");
+            g_settings_set_int(s, "port", port);
+        }
     }
-    run((const char *const[]){ "gsettings", "set", "org.gnome.system.proxy", "mode", "manual", NULL });
+    gnome_set_mode("manual");
 
     S.sysproxy_set = TRUE;
     settings_save();
@@ -221,8 +272,7 @@ void sysproxy_disable(void)
     if (!S.sysproxy_set) return;
     kde_set("ProxyType", S.kde_prev_type && *S.kde_prev_type ? S.kde_prev_type : "0");
     kde_notify();
-    run((const char *const[]){ "gsettings", "set", "org.gnome.system.proxy", "mode",
-        S.gnome_prev_mode && *S.gnome_prev_mode ? S.gnome_prev_mode : "none", NULL });
+    gnome_set_mode(S.gnome_prev_mode && *S.gnome_prev_mode ? S.gnome_prev_mode : "none");
     S.sysproxy_set = FALSE;
     settings_save();
 }

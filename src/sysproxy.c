@@ -57,6 +57,11 @@ void sysproxy_disable(void)
     settings_save();
 }
 
+gboolean sysproxy_pending(void)
+{
+    return FALSE;   /* registry writes are in-process, nothing to wait for */
+}
+
 #else /* ---------- Linux: KDE + GNOME ---------- */
 
 /* Helper processes (kwriteconfig6, dbus-send) run through a sequential

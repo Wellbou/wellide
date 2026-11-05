@@ -4,7 +4,7 @@
 
 <p align="center">
   <b>A tiny VPN client on top of <a href="https://github.com/SagerNet/sing-box">sing-box</a>.</b><br>
-  Written in C and GTK for Linux and Windows. Light on CPU, and it stops drawing entirely when hidden in the tray.
+  Written in C and GTK for Linux and Windows. Light on CPU, stops drawing entirely when hidden in the tray. Nice looks: an animated connect button and themes.
 </p>
 
 ---
@@ -23,23 +23,13 @@ The script installs the build dependencies and sing-box, builds Wellide, and gra
 
 **Windows 10/11:** get `wellide-x.y.z-setup.exe` from [Releases](https://github.com/Wellbou/wellide/releases). It already includes sing-box and wintun.
 
-## The button
-
-<p align="center"><img src="docs/button.svg" alt="the connect button" width="360"></p>
-
-The vortex arms orbit the power button. When you click, they wrap onto it, the theme plays its switch effect, and the arms spring back out. The button shows the current state:
-
-- **Connected:** the button is lit in the theme colour and the orbit glows.
-- **Disconnected:** the button is dark and the arms are dimmed.
-- **Connecting:** the arms stay wrapped around the button and spin.
-
 ## Features
 
 - **Subscriptions and keys:** `https://` subscriptions (with traffic and expiry info), `vless:// vmess:// trojan:// ss:// hy2:// tuic://`. Leave the field empty to paste from the clipboard. `wellide://import/<url>` deep links also work.
 - **Auto** picks the server with the lowest ping and re-checks it every 2 minutes. It skips servers in your own country, since those can't get past geo-blocks.
 - **Automatic ping:** TCP connect time while offline, the real delay through the server once connected.
 - **Modes:** TUN (all traffic), system proxy (KDE, GNOME, Windows), or local port only (`127.0.0.1:12400`, HTTP and SOCKS5).
-- **Local sites go direct:** optional split routing for Russia, Iran and China, based on sing-geoip and sing-geosite rules — plus your own list of domains and IPs that bypass the VPN.
+- **Local sites go direct:** optional split routing for Russia, Iran and China, based on sing-geoip and sing-geosite rules - plus your own list of domains and IPs that bypass the VPN.
 - **Traffic graph** and a tray icon. The UI is in English and Russian, chosen from the system locale.
 
 ## Themes
@@ -57,7 +47,7 @@ Every theme has its own button look and switch effect:
 
 ### Custom themes
 
-Put an `.ini` file into `~/.config/wellide/themes/` (on Windows, `%LOCALAPPDATA%\wellide\themes\`). The theme is applied as soon as you save the file. **Settings → Themes folder…** opens this folder.
+Put an `.ini` file into `~/.config/wellide/themes/` (on Windows, `%LOCALAPPDATA%\wellide\themes\`). The theme is applied as soon as you save the file. **Settings - Themes folder** opens this folder.
 
 ```ini
 [theme]
@@ -92,9 +82,9 @@ file=midnight.css    ; any GTK3 CSS, loaded after the theme
 Measured on Arch with KDE, connected in TUN mode:
 
 - **Memory:** the numbers above are RSS. Only about 17 MB of the UI's memory is its own; the rest is GTK libraries shared with other apps. Wellide never loads images through gdk-pixbuf (which spawns sandboxed helper processes on newer distros): every icon and switch is drawn with cairo.
-- **Idle CPU:** usually 1–3 % with the window open. Measurements were noisy, and single runs sometimes showed 6–15 %.
+- **Idle CPU:** usually 1-3 % with the window open. Measurements were noisy, and single runs sometimes showed 6-15 %.
 - **Hidden in the tray:** the button and graph stop drawing.
-- **How the button stays cheap:** the idle orbit redraws at 20 fps, and the arms are a cached image that is rotated rather than redrawn.
+- **How the animation stays cheap:** the idle orbit around the button redraws at 20 fps, and the arms are a cached image that is rotated rather than redrawn.
 - **Animations off:** CPU drops to zero.
 
 ## Command line
@@ -121,4 +111,4 @@ The Windows build runs in GitHub Actions: MSYS2 UCRT64 for the app, NSIS for the
 
 ## License
 
-[GPL-3.0-or-later](LICENSE). You may use, study, share and modify Wellide, but any distributed version — including forks and rebrands — must stay open source under the same licence.
+[GPL-3.0-or-later](LICENSE). You may use, study, share and modify Wellide, but any distributed version - including forks and rebrands - must stay open source under the same licence.

@@ -37,6 +37,7 @@ static int log_lines;
 static GtkWidget *st_tun_btn, *st_tun_lbl, *st_themes, *st_sites_btn;
 
 static gboolean quitting;
+static gboolean hold_taken;        /* the hold from on_activate */
 static guint ping_timer;
 
 static void tray_update(void);
@@ -208,6 +209,7 @@ void ui_on_state(CoreState st, const char *error)
         if (sysproxy_pending()) return;   /* quit_when_flushed() will close it */
         g_application_quit(G_APPLICATION(app)); return;
     }
+    if (!win) return;   /* callbacks can outlive the window */
     const char *txt = st == ST_ON       ? N_("Подключено", "Connected")
                     : st == ST_STARTING ? N_("Подключение…", "Connecting…")
                     : st == ST_STOPPING ? N_("Отключение…", "Disconnecting…")
@@ -233,6 +235,7 @@ void ui_on_state(CoreState st, const char *error)
 
 void ui_on_traffic(gint64 up, gint64 down)
 {
+    if (!win) return;
     if (up < 0) {
         gtk_label_set_text(GTK_LABEL(h_speed), "");
         gtk_label_set_text(GTK_LABEL(h_total), "");
@@ -249,6 +252,7 @@ void ui_on_traffic(gint64 up, gint64 down)
 
 void ui_on_log(const char *line)
 {
+    if (!log_buf) return;
     GtkTextIter end;
     gtk_text_buffer_get_end_iter(log_buf, &end);
     gtk_text_buffer_insert(log_buf, &end, line, -1);
@@ -306,6 +310,7 @@ void ui_on_delay(const char *tag, int ms, gboolean tcp)
 
 void ui_on_ip(const char *ip, const char *cc)
 {
+    if (!win) return;
     if (!ip) { gtk_label_set_text(GTK_LABEL(h_ip), N_("IP: не удалось проверить", "IP: check failed")); return; }
     g_autofree char *flag = cc && *cc ? flag_emoji(cc) : g_strdup("");
     g_autofree char *t = g_strdup_printf("IP %s %s", ip, flag);
@@ -315,7 +320,7 @@ void ui_on_ip(const char *ip, const char *cc)
 void ui_on_tun_setup(gboolean ok, const char *msg)
 {
     ui_toast(msg);
-    if (!st_tun_btn) return;
+    if (!win || !st_tun_btn) return;
     gtk_widget_set_sensitive(st_tun_btn, TRUE);
     gtk_label_set_text(GTK_LABEL(st_tun_lbl), tun_ready() ? N_("Права выданы ✓", "Granted ✓")
                                                           : N_("Права не выданы", "Not granted"));
@@ -402,7 +407,6 @@ static GtkWidget *page_home(void)
     GtkWidget *center = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
     gtk_widget_set_halign(center, GTK_ALIGN_CENTER);
 
-    /* the vortex *is* the connect button */
     /* the vortex *is* the connect button; its arms orbit around it */
     h_vortex = vortex_new();
     gtk_widget_set_size_request(h_vortex, 300, 300);
@@ -1087,14 +1091,19 @@ static GtkWidget *setting_row(const char *title, const char *hint, GtkWidget *ct
  * resources, and on systems where gdk-pixbuf uses glycin every image load
  * spawns sandboxed helper processes (~40 MB). This one costs nothing and
  * follows the theme (square in pixel themes). */
-typedef struct { gboolean *field; double pos; guint tick; } Toggle;
+typedef struct { gboolean *field; double pos; guint tick; gint64 last; } Toggle;
 
 static gboolean toggle_tick(GtkWidget *w, GdkFrameClock *fc, gpointer ud)
 {
     Toggle *t = g_object_get_data(G_OBJECT(w), "tg");
     double target = *t->field ? 1 : 0;
-    t->pos += (target - t->pos) * (S.animations ? 0.28 : 1);
-    if (fabs(t->pos - target) < 0.01) { t->pos = target; t->tick = 0; gtk_widget_queue_draw(w); return G_SOURCE_REMOVE; }
+    /* dt-based: a per-frame step finished the slide twice as fast on a
+     * 144 Hz screen as on a 60 Hz one */
+    gint64 ft = gdk_frame_clock_get_frame_time(fc);
+    double dt = t->last ? MIN((ft - t->last) / 1e6, 0.1) : 1 / 60.0;
+    t->last = ft;
+    t->pos += (target - t->pos) * (S.animations ? MIN(dt * 16.0, 1.0) : 1.0);
+    if (fabs(t->pos - target) < 0.01) { t->pos = target; t->tick = 0; t->last = 0; gtk_widget_queue_draw(w); return G_SOURCE_REMOVE; }
     gtk_widget_queue_draw(w);
     return G_SOURCE_CONTINUE;
 }
@@ -1393,9 +1402,35 @@ static void show_window(void)
     gtk_window_present(GTK_WINDOW(win));
 }
 
+/* Reached only when nothing can host a tray icon (on_delete returns TRUE
+ * otherwise). Drop the hold from on_activate so the app exits instead of
+ * running on with a dangling window pointer, and make sure the callbacks
+ * above see win == NULL. */
+static void on_window_destroy(GtkWidget *w, gpointer ud)
+{
+    win = NULL;
+    if (hold_taken) {
+        hold_taken = FALSE;
+        g_application_release(G_APPLICATION(app));
+    }
+}
+
+/* An icon object exists even when no desktop shell hosts it (bare WM,
+ * GNOME without the extension). Hiding the window then would leave the
+ * app unreachable, so ask the icon itself. */
+static gboolean tray_visible(void)
+{
+    if (!have_tray || !tray) return FALSE;
+#ifdef HAVE_APPINDICATOR
+    return app_indicator_get_status(tray) != APP_INDICATOR_STATUS_PASSIVE;
+#else
+    return gtk_status_icon_is_embedded(tray);
+#endif
+}
+
 static gboolean on_delete(GtkWidget *w, GdkEvent *e, gpointer ud)
 {
-    if (have_tray) { gtk_widget_hide(win); return TRUE; }  /* keep running in the tray */
+    if (tray_visible()) { gtk_widget_hide(win); return TRUE; }  /* keep running in the tray */
     return FALSE;
 }
 
@@ -1420,6 +1455,7 @@ static void do_quit(void)
     if (quitting) return;
     if (core_state() == ST_OFF) { g_application_quit(G_APPLICATION(app)); return; }
     quitting = TRUE;
+    core_cancel_restart();   /* a queued restart must not revive the core */
     core_stop();
     g_timeout_add_seconds(8, hard_quit, NULL);
     g_timeout_add(300, quit_when_flushed, NULL);
@@ -1478,6 +1514,7 @@ static void build_tray(void)
     g_autoptr(GdkPixbuf) pb = gdk_pixbuf_get_from_surface(cs, 0, 0, 32, 32);
     cairo_surface_destroy(cs);
     tray = gtk_status_icon_new_from_pixbuf(pb);
+    if (!tray) return;   /* nothing can host it: closing the window must quit */
     gtk_status_icon_set_tooltip_text(tray, "Wellide");
     g_signal_connect(tray, "activate", G_CALLBACK(on_si_activate), NULL);
     g_signal_connect(tray, "popup-menu", G_CALLBACK(on_si_menu), NULL);
@@ -1544,6 +1581,7 @@ static void on_activate(GtkApplication *a, gpointer ud)
         g_list_free_full(icons, g_object_unref);
     }
     g_signal_connect(win, "delete-event", G_CALLBACK(on_delete), NULL);
+    g_signal_connect(win, "destroy", G_CALLBACK(on_window_destroy), NULL);
 
     GtkWidget *overlay = gtk_overlay_new();
     GtkWidget *root = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
@@ -1608,6 +1646,7 @@ static void on_activate(GtkApplication *a, gpointer ud)
     gtk_widget_show_all(overlay);
     if (!(S.start_hidden && have_tray)) show_window();
     g_application_hold(G_APPLICATION(a));
+    hold_taken = TRUE;
 
     rules_update_async(FALSE);
     auto_update(NULL);
@@ -1651,9 +1690,15 @@ static int on_command_line(GApplication *a, GApplicationCommandLine *cl, gpointe
         } else if (!strcmp(o, "--status")) {
             CoreState st = core_state();
             Profile *p = profile_active();
-            g_application_command_line_print(cl, "%s\t%s\t%s\n",
+            g_autofree char *err = g_strdup(core_last_error());
+            /* one line, so scripts can keep splitting on tabs */
+            for (char *q = err; q && *q; q++)
+                if (*q == '\n' || *q == '\r' || *q == '\t') *q = ' ';
+            if (err) g_strstrip(err);
+            g_application_command_line_print(cl, "%s\t%s\t%s\t%s\n",
                 st == ST_ON ? "on" : st == ST_OFF ? "off" : "busy",
-                p ? p->name : "-", S.selected ? S.selected : "auto");
+                p ? p->name : "-", S.selected ? S.selected : "auto",
+                err && *err ? err : "-");
             /* print and leave: bringing the window up here would autoconnect
              * and never exit when no other instance is running */
             return 0;

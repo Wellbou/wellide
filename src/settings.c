@@ -137,8 +137,11 @@ void settings_save(void)
     g_key_file_set_integer(kf, "main", "win_prev_enable", S.win_prev_enable);
     g_key_file_set_int64(kf, "main", "rules_updated", S.rules_updated);
 
+    /* atomic: a crash mid-write must not truncate every setting */
+    gsize len = 0;
+    g_autofree char *data = g_key_file_to_data(kf, &len, NULL);
     g_autofree char *p = ini_path();
-    g_key_file_save_to_file(kf, p, NULL);
+    if (data) g_file_set_contents_full(p, data, len, G_FILE_SET_CONTENTS_CONSISTENT, 0600, NULL);
 }
 
 /* ---------- custom direct-sites list ----------
@@ -175,6 +178,7 @@ static char *norm_site(const char *raw)
 
     char *scheme = strstr(host, "://");
     if (scheme) host = scheme + 3;
+    if (!*host) return NULL;                     /* "https://" with nothing after it */
 
     /* "1.2.3.0/24" passes through as a CIDR */
     char *slash = strchr(host, '/');

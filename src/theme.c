@@ -245,10 +245,14 @@ char *theme_css(const Theme *t)
     g_string_append_printf(s,
         "* { outline-width: 0; }\n"
 
-        /* smooth state changes everywhere; GTK animates colour/shadow/size */
+        /* Smooth state changes, but only for properties that repaint.
+         * "transition: all" also catches margin and padding, so every
+         * hover re-laid-out the whole list on each frame. */
         "button, .nav, row, entry, switch, switch slider, progressbar progress, .card {"
-        "   transition: all 180ms cubic-bezier(0.2, 0.8, 0.2, 1); }\n"
-        "row.server:hover { margin-left: 4px; }\n"
+        "   transition: background-color 180ms cubic-bezier(0.2, 0.8, 0.2, 1),"
+        "               color 180ms cubic-bezier(0.2, 0.8, 0.2, 1),"
+        "               border-color 180ms cubic-bezier(0.2, 0.8, 0.2, 1),"
+        "               box-shadow 180ms cubic-bezier(0.2, 0.8, 0.2, 1); }\n"
         "window, .main-bg { background-color: %s; color: %s; }\n"
         "label { color: %s; }\n"
         ".dim, .dim label { color: %s; }\n"

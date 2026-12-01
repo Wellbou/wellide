@@ -18,9 +18,17 @@ static guint ready_poll;
 static int ready_tries;
 static GString *last_err;          /* tail of core output, for error reports */
 static gboolean restart_pending;
+static gboolean ready_timeout;     /* start gave up waiting for the API */
 static gint64 tot_up, tot_down;
 
 CoreState core_state(void) { return state; }
+
+/* Why the core is down. Only meaningful in ST_OFF: while it runs, last_err
+ * holds a tail of its log rather than an error. */
+const char *core_last_error(void)
+{
+    return state == ST_OFF && last_err && last_err->len ? last_err->str : NULL;
+}
 
 static void set_state(CoreState st, const char *err)
 {
@@ -242,7 +250,11 @@ static char *build_config(Profile *p, GError **err)
     g_autofree const char **cidrs = carr(ci);
 
     const char *sel = S.selected && *S.selected ? S.selected : "auto";
-    if (strcmp(sel, "auto") && !profile_find_server(p, sel)) sel = "auto";
+    if (strcmp(sel, "auto")) {
+        /* a separator (0.0.0.0 header row) has no outbound of its own */
+        Server *cur = profile_find_server(p, sel);
+        if (!cur || cur->separator) sel = "auto";
+    }
 
     g_autoptr(JsonBuilder) b = json_builder_new();
     if (!b) { json_backend_error(err); return NULL; }
@@ -553,7 +565,11 @@ static void on_core_exit(GObject *src, GAsyncResult *res, gpointer ud)
         return;
     }
     if (was == ST_STOPPING) {
-        set_state(ST_OFF, NULL);
+        /* a stop we asked for: quiet, unless the start ran out of time */
+        g_autofree char *msg = NULL;
+        if (ready_timeout && last_err->len) { msg = g_strdup(last_err->str); g_strstrip(msg); }
+        ready_timeout = FALSE;
+        set_state(ST_OFF, msg);
     } else {
         g_autofree char *e = last_err->len ? g_strdup(last_err->str)
                                            : g_strdup(N_("ядро sing-box неожиданно завершилось", "sing-box exited unexpectedly"));
@@ -593,6 +609,7 @@ static gboolean poll_ready(gpointer ud)
     if (state != ST_STARTING) { ready_poll = 0; return G_SOURCE_REMOVE; }
     if (++ready_tries > 60) {                      /* 15 s */
         ready_poll = 0;
+        ready_timeout = TRUE;                      /* report it after the stop */
         g_string_append(last_err, N_("ядро не ответило за 15 секунд\n", "the core did not respond within 15 s\n"));
         core_stop();
         return G_SOURCE_REMOVE;
@@ -608,6 +625,7 @@ void core_start(void)
     if (state != ST_OFF) return;
     if (!last_err) last_err = g_string_new(NULL);
     g_string_truncate(last_err, 0);
+    ready_timeout = FALSE;
 
     Profile *p = profile_active();
     if (!p) { ui_on_state(ST_OFF, N_("сначала добавьте профиль (подписку)", "add a profile (subscription) first")); return; }
@@ -683,6 +701,13 @@ void core_restart(void)
         restart_pending = TRUE;
         core_stop();
     }
+}
+
+/* quitting: without this a pending restart relaunches the core while the
+ * app is shutting down, and the quit path waits for a core nobody wants */
+void core_cancel_restart(void)
+{
+    restart_pending = FALSE;
 }
 
 /* ---------- API calls ---------- */
@@ -853,7 +878,11 @@ static void on_traffic_open(GObject *src, GAsyncResult *res, gpointer ud)
 {
     GInputStream *s = soup_session_send_finish(SOUP_SESSION(src), res, NULL);
     g_object_unref(ud);
-    if (!s) return;
+    if (!s) {
+        /* the request can land before the API listens: reconnect */
+        if (state == ST_ON) g_timeout_add_seconds(1, traffic_retry, NULL);
+        return;
+    }
     GDataInputStream *in = g_data_input_stream_new(s);
     g_object_unref(s);
     read_traffic(in);

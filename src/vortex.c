@@ -928,6 +928,10 @@ static void on_unmap(GtkWidget *w, gpointer ud)
 {
     Vortex *v = V(w);
     if (v->timer) { g_source_remove(v->timer); v->timer = 0; }
+    /* frame callbacks too: on_map adds them again. Relying on the frame
+     * clock to stop by itself leaves a registered callback that may not
+     * be re-attached when the window comes back. */
+    if (v->tick) { gtk_widget_remove_tick_callback(w, v->tick); v->tick = 0; }
     /* free the buffers while hidden (tray) */
     drop_caches(v);
 }

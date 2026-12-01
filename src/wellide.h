@@ -109,9 +109,11 @@ gboolean rules_available(const char *region, gboolean *geoip, gboolean *geosite)
 
 /* core.c */
 CoreState core_state(void);
+const char *core_last_error(void);   /* why the core is down, or NULL */
 void core_start(void);
 void core_stop(void);
 void core_restart(void);
+void core_cancel_restart(void);   /* drop a pending restart (quit path) */
 void core_select(const char *tag);
 void core_test_delay(const char *tag);
 void core_test_all(void);

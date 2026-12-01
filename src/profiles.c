@@ -120,10 +120,13 @@ void profiles_save(void)
     if (!g || !root) return;
     json_generator_set_pretty(g, TRUE);
     json_generator_set_root(g, root);
+    gsize len = 0;
+    g_autofree char *data = json_generator_to_data(g, &len);
+    if (!data) return;
     g_autofree char *d = wl_config_dir();
     g_autofree char *f = g_build_filename(d, "profiles.json", NULL);
-    json_generator_to_file(g, f, NULL);
-    g_chmod(f, 0600);
+    /* atomic: a crash mid-save must not truncate the profile list */
+    g_file_set_contents_full(f, data, len, G_FILE_SET_CONTENTS_CONSISTENT, 0600, NULL);
 }
 
 void profiles_load(void)
@@ -138,6 +141,7 @@ void profiles_load(void)
     JsonArray *a = json_node_get_array(root);
     for (guint i = 0; i < json_array_get_length(a); i++) {
         JsonObject *o = json_array_get_object_element(a, i);
+        if (!o) continue;   /* hand-edited file: skip anything that is not an object */
         Profile *p = g_new0(Profile, 1);
         p->id = g_strdup(json_object_get_string_member_with_default(o, "id", ""));
         p->name = g_strdup(json_object_get_string_member_with_default(o, "name", "Profile"));
@@ -214,17 +218,31 @@ static char *header_title(SoupMessageHeaders *h)
     return NULL;
 }
 
+/* A request is tracked by profile id, never by pointer: the user can
+ * delete a profile while a fetch is in flight, and the reply must not
+ * touch freed memory. A new profile is owned by its fetch until the
+ * moment it is added to PROFILES. */
 typedef struct {
-    Profile *p;       /* existing profile when updating */
+    char *id;
+    char *url;        /* captured up front: the profile may be gone later */
+    Profile *owned;   /* non-NULL only while is_new */
     gboolean is_new;
     ProfileDoneCb cb;
     gpointer ud;
     SoupMessage *msg;
 } Fetch;
 
+static void fetch_done(Fetch *f)
+{
+    g_free(f->id);
+    g_free(f->url);
+    g_free(f);
+}
+
 static void finish_profile(Fetch *f, const char *body, SoupMessageHeaders *h)
 {
-    Profile *p = f->p;
+    Profile *p = f->is_new ? f->owned : profile_by_id(f->id);
+    if (!p) return;   /* deleted while the request was in flight */
     g_autoptr(GPtrArray) test = links_parse(body);
     if (test->len == 0) {
         f->cb(NULL, N_("в подписке не нашлось поддерживаемых серверов", "no supported servers in this subscription"), f->ud);
@@ -263,7 +281,7 @@ static void on_fetched(GObject *src, GAsyncResult *res, gpointer data)
     if (err || status != 200) {
         g_autofree char *e = err ? g_strdup(err->message) : g_strdup_printf("HTTP %u", status);
         f->cb(NULL, e, f->ud);
-        if (f->is_new) profile_free(f->p);
+        if (f->is_new) profile_free(f->owned);
     } else {
         gsize n = 0;
         const char *d = g_bytes_get_data(bytes, &n);
@@ -273,16 +291,16 @@ static void on_fetched(GObject *src, GAsyncResult *res, gpointer data)
     if (bytes) g_bytes_unref(bytes);
     g_clear_error(&err);
     g_object_unref(f->msg);
-    g_free(f);
+    fetch_done(f);
 }
 
 static void fetch(Fetch *f)
 {
-    f->msg = soup_message_new("GET", f->p->url);
+    f->msg = soup_message_new("GET", f->url);
     if (!f->msg) {
         f->cb(NULL, N_("неверная ссылка", "invalid link"), f->ud);
-        if (f->is_new) profile_free(f->p);
-        g_free(f);
+        if (f->is_new) profile_free(f->owned);
+        fetch_done(f);
         return;
     }
     soup_message_headers_replace(soup_message_get_request_headers(f->msg), "User-Agent", SUB_UA);
@@ -296,8 +314,9 @@ void profile_add_async(const char *input, ProfileDoneCb cb, gpointer ud)
     f->is_new = TRUE;
     f->cb = cb;
     f->ud = ud;
-    Profile *p = f->p = g_new0(Profile, 1);
+    Profile *p = f->owned = g_new0(Profile, 1);
     p->id = g_uuid_string_random();
+    f->id = g_strdup(p->id);
     p->interval_h = 12;
 
     gboolean is_url = (g_str_has_prefix(in, "http://") || g_str_has_prefix(in, "https://"))
@@ -315,11 +334,12 @@ void profile_add_async(const char *input, ProfileDoneCb cb, gpointer ud)
             p->name = g_strdup(u && g_uri_get_host(u) ? g_uri_get_host(u) : N_("Подписка", "Subscription"));
         }
         p->url = g_strdup(in);
+        f->url = g_strdup(p->url);
         fetch(f);
     } else {
         p->name = g_strdup(N_("Мои ссылки", "My links"));
         finish_profile(f, in, NULL);
-        g_free(f);
+        fetch_done(f);
     }
 }
 
@@ -327,7 +347,8 @@ void profile_update_async(Profile *p, ProfileDoneCb cb, gpointer ud)
 {
     if (!p->url) { cb(p->id, NULL, ud); return; }
     Fetch *f = g_new0(Fetch, 1);
-    f->p = p;
+    f->id = g_strdup(p->id);
+    f->url = g_strdup(p->url);
     f->cb = cb;
     f->ud = ud;
     fetch(f);

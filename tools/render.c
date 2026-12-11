@@ -5,6 +5,9 @@
 
 int main(int argc, char **argv)
 {
+    g_autofree char *tmp_cfg = g_dir_make_tmp("wellide-render-XXXXXX", NULL);
+    if (tmp_cfg) g_setenv("XDG_CONFIG_HOME", tmp_cfg, TRUE);
+
     if (argc > 2 && !strcmp(argv[1], "--stills")) {
         /* one still per built-in theme: half ON (left), card-sized */
         WL_RU = FALSE;

@@ -1,5 +1,5 @@
 import math,sys
-def vortex(N,rot=0.0,arms=4,twist=1.5,thick=0.55,eye=1.0,clean=True):
+def vortex(N,rot=0.0,arms=4,twist=1.55,thick=0.55,eye=1.0,clean=True):
     c=(N-1)/2; g=[[0]*N for _ in range(N)]
     for y in range(N):
         for x in range(N):
@@ -20,5 +20,8 @@ def vortex(N,rot=0.0,arms=4,twist=1.5,thick=0.55,eye=1.0,clean=True):
     return g
 def show(g): print("\n".join(" ".join(".#@o"[v] for v in row) for row in g))
 if __name__=="__main__":
+    if len(sys.argv)<4:
+        print(f"usage: {sys.argv[0]} <N> <twist> <thick> [eye]",file=sys.stderr)
+        sys.exit(1)
     N=int(sys.argv[1]); tw=float(sys.argv[2]); th=float(sys.argv[3]); eye=float(sys.argv[4]) if len(sys.argv)>4 else 1.0
     show(vortex(N,twist=tw,thick=th,eye=eye))

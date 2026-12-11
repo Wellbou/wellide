@@ -29,6 +29,7 @@ static gboolean on_draw(GtkWidget *w, cairo_t *cr, gpointer ud)
     Graph *g = G(w);
     int W = gtk_widget_get_allocated_width(w), H = gtk_widget_get_allocated_height(w);
     const int px = 4;                                     /* pixel size */
+    if (W < px || H < px) return TRUE;
     int rows = H / px;
 
     /* dotted baseline grid */
@@ -42,19 +43,18 @@ static gboolean on_draw(GtkWidget *w, cairo_t *cr, gpointer ud)
 
     double mx = 1;
     for (int i = 0; i < g->count; i++) mx = MAX(mx, MAX(at(g->up, g, i), at(g->down, g, i)));
-    if (g->scale <= 0) g->scale = mx;
-    g->scale += (mx - g->scale) * 0.08;
+    double scale = g->scale > 0 ? g->scale : mx;
 
     /* sub-sample scroll so the bars glide left between 1 s samples */
     double frac = MIN((g_get_monotonic_time() - g->last_push) / 1e6, 1.0);
-    double step = (double)W / (SAMPLES - 1);
+    double step = (double)(W - px) / (SAMPLES - 1);
     for (int pass = 0; pass < 2; pass++) {
         double *a = pass ? g->up : g->down;
         GdkRGBA *c = pass ? &g->cu : &g->cd;
         for (int i = 0; i < g->count; i++) {
-            double x = W - (g->count - 1 - i + frac) * step;
+            double x = (W - px) - (g->count - 1 - i + frac) * step;
             if (x < -step) continue;
-            int hcells = (int)round(at(a, g, i) / g->scale * (rows - 1));
+            int hcells = (int)round(at(a, g, i) / scale * (rows - 1));
             if (hcells <= 0) continue;
             int bx = (int)floor(x / px) * px;
             double alpha = pass ? 0.95 : 0.55;
@@ -75,6 +75,10 @@ static gboolean on_timer(gpointer ud)
     Graph *g = G(w);
     if (!gtk_widget_get_mapped(w) || g->count < 2 ||
         g_get_monotonic_time() - g->last_push > 1500000) { g->tick = 0; gtk_widget_queue_draw(w); return G_SOURCE_REMOVE; }
+    double mx = 1;
+    for (int i = 0; i < g->count; i++) mx = MAX(mx, MAX(at(g->up, g, i), at(g->down, g, i)));
+    if (g->scale <= 0) g->scale = mx;
+    else g->scale += (mx - g->scale) * 0.08;
     gtk_widget_queue_draw(w);
     return G_SOURCE_CONTINUE;
 }

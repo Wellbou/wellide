@@ -51,27 +51,41 @@ static void detect_lang(void)
     WL_RU = FALSE;
     for (int i = 0; langs[i]; i++) {
         if (g_str_has_prefix(langs[i], "ru") || g_str_has_prefix(langs[i], "uk") ||
-            g_str_has_prefix(langs[i], "be")) { WL_RU = TRUE; break; }
-        if (g_str_has_prefix(langs[i], "en")) break;
+            g_str_has_prefix(langs[i], "be")) { WL_RU = TRUE; return; }
+        if (g_str_has_prefix(langs[i], "en")) return;
     }
 #ifdef G_OS_WIN32
     {
-        char *l = g_win32_getlocale();
+        g_autofree char *l = g_win32_getlocale();
         WL_RU = l && (g_str_has_prefix(l, "ru") || g_str_has_prefix(l, "uk") || g_str_has_prefix(l, "be"));
-        g_free(l);
     }
 #endif
 }
 
 /* default region: the user's own country, if we have rules for it */
+static const char *region_from_locale(const char *loc)
+{
+    if (!loc) return NULL;
+    if (g_str_has_prefix(loc, "ru")) return "ru";
+    if (g_str_has_prefix(loc, "fa")) return "ir";
+    if (g_str_has_prefix(loc, "zh_CN") || g_str_has_prefix(loc, "zh-CN")) return "cn";
+    return NULL;
+}
+
 static const char *default_region(void)
 {
     const char *const *langs = g_get_language_names();
     for (int i = 0; langs[i]; i++) {
-        if (g_str_has_prefix(langs[i], "ru")) return "ru";
-        if (g_str_has_prefix(langs[i], "fa")) return "ir";
-        if (g_str_has_prefix(langs[i], "zh_CN")) return "cn";
+        const char *r = region_from_locale(langs[i]);
+        if (r) return r;
     }
+#ifdef G_OS_WIN32
+    {
+        g_autofree char *l = g_win32_getlocale();
+        const char *r = region_from_locale(l);
+        if (r) return r;
+    }
+#endif
     return "";
 }
 
@@ -97,6 +111,7 @@ void settings_load(void)
     S.direct_sites = kf_str(kf, "direct_sites", "");
     S.port = CLAMP(kf_int(kf, "port", 12400), 1024, 65535);
     S.api_port = CLAMP(kf_int(kf, "api_port", 12409), 1024, 65535);
+    if (S.api_port == S.port) S.api_port = (S.port == 65535) ? 65534 : S.port + 1;
     S.autoconnect = kf_bool(kf, "autoconnect", FALSE);
     S.start_hidden = kf_bool(kf, "start_hidden", FALSE);
     S.animations = kf_bool(kf, "animations", TRUE);
@@ -105,8 +120,23 @@ void settings_load(void)
     S.selected = kf_str(kf, "selected", "auto");
     S.sysproxy_set = kf_bool(kf, "sysproxy_set", FALSE);
     S.kde_prev_type = kf_str(kf, "kde_prev_type", "0");
+    S.kde_prev_http = kf_str(kf, "kde_prev_http", "");
+    S.kde_prev_https = kf_str(kf, "kde_prev_https", "");
+    S.kde_prev_ftp = kf_str(kf, "kde_prev_ftp", "");
+    S.kde_prev_socks = kf_str(kf, "kde_prev_socks", "");
+    S.kde_prev_noproxy = kf_str(kf, "kde_prev_noproxy", "");
     S.gnome_prev_mode = kf_str(kf, "gnome_prev_mode", "none");
+    S.gnome_prev_http_host = kf_str(kf, "gnome_prev_http_host", "");
+    S.gnome_prev_http_port = kf_int(kf, "gnome_prev_http_port", 0);
+    S.gnome_prev_https_host = kf_str(kf, "gnome_prev_https_host", "");
+    S.gnome_prev_https_port = kf_int(kf, "gnome_prev_https_port", 0);
+    S.gnome_prev_socks_host = kf_str(kf, "gnome_prev_socks_host", "");
+    S.gnome_prev_socks_port = kf_int(kf, "gnome_prev_socks_port", 0);
+    S.gnome_prev_ignore = kf_str(kf, "gnome_prev_ignore", "");
     S.win_prev_enable = kf_int(kf, "win_prev_enable", 0);
+    S.win_prev_server = kf_str(kf, "win_prev_server", "");
+    S.win_prev_override = kf_str(kf, "win_prev_override", "");
+    S.win_prev_pac = kf_str(kf, "win_prev_pac", "");
     S.rules_updated = g_key_file_get_int64(kf, "main", "rules_updated", NULL);
     if (strcmp(S.region, "ru") && strcmp(S.region, "ir") && strcmp(S.region, "cn")) {
         g_free(S.region);
@@ -132,9 +162,24 @@ void settings_save(void)
     g_key_file_set_string(kf, "main", "active", S.active ? S.active : "");
     g_key_file_set_string(kf, "main", "selected", S.selected ? S.selected : "auto");
     g_key_file_set_boolean(kf, "main", "sysproxy_set", S.sysproxy_set);
-    g_key_file_set_string(kf, "main", "kde_prev_type", S.kde_prev_type);
-    g_key_file_set_string(kf, "main", "gnome_prev_mode", S.gnome_prev_mode);
+    g_key_file_set_string(kf, "main", "kde_prev_type", S.kde_prev_type ? S.kde_prev_type : "0");
+    g_key_file_set_string(kf, "main", "kde_prev_http", S.kde_prev_http ? S.kde_prev_http : "");
+    g_key_file_set_string(kf, "main", "kde_prev_https", S.kde_prev_https ? S.kde_prev_https : "");
+    g_key_file_set_string(kf, "main", "kde_prev_ftp", S.kde_prev_ftp ? S.kde_prev_ftp : "");
+    g_key_file_set_string(kf, "main", "kde_prev_socks", S.kde_prev_socks ? S.kde_prev_socks : "");
+    g_key_file_set_string(kf, "main", "kde_prev_noproxy", S.kde_prev_noproxy ? S.kde_prev_noproxy : "");
+    g_key_file_set_string(kf, "main", "gnome_prev_mode", S.gnome_prev_mode ? S.gnome_prev_mode : "none");
+    g_key_file_set_string(kf, "main", "gnome_prev_http_host", S.gnome_prev_http_host ? S.gnome_prev_http_host : "");
+    g_key_file_set_integer(kf, "main", "gnome_prev_http_port", S.gnome_prev_http_port);
+    g_key_file_set_string(kf, "main", "gnome_prev_https_host", S.gnome_prev_https_host ? S.gnome_prev_https_host : "");
+    g_key_file_set_integer(kf, "main", "gnome_prev_https_port", S.gnome_prev_https_port);
+    g_key_file_set_string(kf, "main", "gnome_prev_socks_host", S.gnome_prev_socks_host ? S.gnome_prev_socks_host : "");
+    g_key_file_set_integer(kf, "main", "gnome_prev_socks_port", S.gnome_prev_socks_port);
+    g_key_file_set_string(kf, "main", "gnome_prev_ignore", S.gnome_prev_ignore ? S.gnome_prev_ignore : "");
     g_key_file_set_integer(kf, "main", "win_prev_enable", S.win_prev_enable);
+    g_key_file_set_string(kf, "main", "win_prev_server", S.win_prev_server ? S.win_prev_server : "");
+    g_key_file_set_string(kf, "main", "win_prev_override", S.win_prev_override ? S.win_prev_override : "");
+    g_key_file_set_string(kf, "main", "win_prev_pac", S.win_prev_pac ? S.win_prev_pac : "");
     g_key_file_set_int64(kf, "main", "rules_updated", S.rules_updated);
 
     /* atomic: a crash mid-write must not truncate every setting */
@@ -180,32 +225,44 @@ static char *norm_site(const char *raw)
     if (scheme) host = scheme + 3;
     if (!*host) return NULL;                     /* "https://" with nothing after it */
 
-    /* "1.2.3.0/24" passes through as a CIDR */
-    char *slash = strchr(host, '/');
-    if (slash) {
-        *slash = '\0';
-        const char *pfx = slash + 1;
-        int pfx_v = atoi(pfx);
+    /* "1.2.3.0/24" passes through as a CIDR; otherwise cut at path/query/fragment */
+    size_t cut = strcspn(host, "/?#");
+    if (host[cut] == '/') {
+        host[cut] = '\0';
+        const char *pfx = host + cut + 1;
         gboolean digits = *pfx && strlen(pfx) <= 3;
         for (const char *c = pfx; digits && *c; c++)
             if (!g_ascii_isdigit(*c)) digits = FALSE;
+        int pfx_v = digits ? atoi(pfx) : -1;
         int pfx_max = strchr(host, ':') ? 128 : 32;
         if (digits && pfx_v >= 0 && pfx_v <= pfx_max && g_hostname_is_ip_address(host)) {
             g_autofree char *ip = g_ascii_strdown(host, -1);
-            return g_strdup_printf("%s/%s", ip, pfx);
+            return g_strdup_printf("%s/%d", ip, pfx_v);
         }
-        /* otherwise the slash starts a URL path: drop it below */
+        /* otherwise the slash starts a URL path: keep host only */
+    } else if (host[cut]) {
+        host[cut] = '\0';
     }
 
-    if (!g_hostname_is_ip_address(host)) {       /* port; IPv6 uses colons */
+    if (host[0] == '[') {
+        char *rb = strchr(host, ']');
+        if (rb && (rb[1] == '\0' || rb[1] == ':')) {
+            *rb = '\0';
+            host++;
+        } else {
+            return NULL;
+        }
+    } else if (!g_hostname_is_ip_address(host)) {       /* port; bare IPv6 uses colons */
         char *colon = strrchr(host, ':');
         if (colon) *colon = '\0';
     }
     while (*host == '.') host++;
-    for (char *e = host + strlen(host) - 1; e >= host && *e == '.'; e--) *e = '\0';
+    size_t hlen = strlen(host);
+    while (hlen > 0 && host[hlen - 1] == '.') host[--hlen] = '\0';
+    if (!*host) return NULL;
 
     if (g_hostname_is_ip_address(host)) return g_ascii_strdown(host, -1);
-    if (g_str_has_prefix(host, "www.")) host += 4;
+    if (g_str_has_prefix(host, "www.") && strchr(host + 4, '.')) host += 4;
     char *lc = g_ascii_strdown(host, -1);
     if (lc && !g_str_is_ascii(lc)) {          /* IDN: сайт.рф -> xn--… */
         char *idn = g_hostname_to_ascii(lc);
@@ -235,6 +292,7 @@ GPtrArray *wl_direct_list(const char *text)
 
 char *fmt_bytes(gint64 b)
 {
+    if (b < 0) b = 0;
     const char *ru[] = { "Б", "КБ", "МБ", "ГБ", "ТБ" };
     const char *en[] = { "B", "KB", "MB", "GB", "TB" };
     const char **u = WL_RU ? ru : en;
@@ -247,13 +305,23 @@ char *fmt_bytes(gint64 b)
 
 char *flag_emoji(const char *cc)
 {
-    if (!cc || strlen(cc) != 2) return g_strdup("🌐");
+    if (!cc || strlen(cc) != 2 || !g_ascii_isalpha(cc[0]) || !g_ascii_isalpha(cc[1])) {
+#ifdef G_OS_WIN32
+        return g_strdup("•");
+#else
+        return g_strdup("🌐");
+#endif
+    }
+#ifdef G_OS_WIN32
+    return g_strdup_printf("[%c%c]", g_ascii_toupper(cc[0]), g_ascii_toupper(cc[1]));
+#else
     gunichar a = 0x1F1E6 + (g_ascii_toupper(cc[0]) - 'A');
     gunichar b = 0x1F1E6 + (g_ascii_toupper(cc[1]) - 'A');
     char buf[16] = { 0 };
     int n = g_unichar_to_utf8(a, buf);
     g_unichar_to_utf8(b, buf + n);
     return g_strdup(buf);
+#endif
 }
 
 /* first regional-indicator pair in the text -> "NL" */

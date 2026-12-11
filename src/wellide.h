@@ -69,8 +69,23 @@ typedef struct {
     char *selected;   /* outbound tag or "auto" */
     gboolean sysproxy_set;   /* crash recovery marker */
     char *kde_prev_type;
+    char *kde_prev_http;
+    char *kde_prev_https;
+    char *kde_prev_ftp;
+    char *kde_prev_socks;
+    char *kde_prev_noproxy;
     char *gnome_prev_mode;
+    char *gnome_prev_http_host;
+    int gnome_prev_http_port;
+    char *gnome_prev_https_host;
+    int gnome_prev_https_port;
+    char *gnome_prev_socks_host;
+    int gnome_prev_socks_port;
+    char *gnome_prev_ignore;
     int win_prev_enable;
+    char *win_prev_server;
+    char *win_prev_override;
+    char *win_prev_pac;
     gint64 rules_updated;
 } Settings;
 
@@ -117,6 +132,7 @@ void core_cancel_restart(void);   /* drop a pending restart (quit path) */
 void core_select(const char *tag);
 void core_test_delay(const char *tag);
 void core_test_all(void);
+void core_cancel_pings(void);
 void core_check_ip(void);
 gint64 core_total_up(void);
 gint64 core_total_down(void);
@@ -124,11 +140,15 @@ const char *core_bin(void);
 gboolean server_in_region(Server *s);
 gboolean tun_ready(void);
 void tun_setup_async(void);
+#ifdef G_OS_WIN32
+int wl_win_tun_helper_main(int argc, char **argv);
+#endif
 
 /* sysproxy.c */
 void sysproxy_enable(int port);
 void sysproxy_disable(void);
 gboolean sysproxy_pending(void);
+void sysproxy_flush(void);
 
 /* theme.c — see the header comment there for the custom theme format */
 typedef enum {
@@ -150,6 +170,7 @@ typedef struct {
 
 void themes_reload(void);
 void themes_watch(void (*cb)(void));
+void themes_unwatch(void);
 GPtrArray *themes_list(void);
 const Theme *theme_current(void);
 char *theme_css(const Theme *t);

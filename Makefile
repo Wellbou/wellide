@@ -5,7 +5,7 @@ PKGS    = gtk+-3.0 json-glib-1.0 libsoup-3.0
 # system tray: libayatana-appindicator on Linux if present, GtkStatusIcon otherwise
 ifeq ($(OS),Windows_NT)
   EXE      = .exe
-  LDLIBS  += -lwininet -mwindows
+  LDLIBS  += -lwininet -lshell32 -ladvapi32 -mwindows
   WINRES   = build/wellide.res.o
 else
   ifeq ($(shell $(PKG_CONFIG) --exists ayatana-appindicator3-0.1 && echo y),y)
@@ -38,8 +38,8 @@ build/wellide.res.o: packaging/windows/wellide.rc packaging/windows/wellide.ico 
 build:
 	mkdir -p build
 
-install: wellide
-	install -Dm755 wellide $(DESTDIR)$(PREFIX)/bin/wellide
+install: wellide$(EXE)
+	install -Dm755 wellide$(EXE) $(DESTDIR)$(PREFIX)/bin/wellide$(EXE)
 	install -Dm644 data/wellide.desktop $(DESTDIR)$(PREFIX)/share/applications/wellide.desktop
 	install -Dm644 data/icons/wellide.svg $(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/wellide.svg
 	install -Dm644 data/icons/wellide-on.svg $(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/wellide-on.svg
@@ -50,7 +50,7 @@ install: wellide
 	  $(DESTDIR)$(PREFIX)/share/metainfo/io.github.wellbou.wellide.metainfo.xml
 
 uninstall:
-	rm -f $(DESTDIR)$(PREFIX)/bin/wellide \
+	rm -f $(DESTDIR)$(PREFIX)/bin/wellide$(EXE) \
 	      $(DESTDIR)$(PREFIX)/share/applications/wellide.desktop \
 	      $(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/wellide.svg \
 	      $(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/wellide-on.svg \
@@ -61,13 +61,19 @@ art:
 	python3 tools/art.py
 
 clean:
-	rm -rf build wellide wellide.exe
+	rm -rf build wellide wellide.exe tools/render tools/render.exe tests/test_core tests/test_core.exe
 
-.PHONY: install uninstall clean art
+.PHONY: install uninstall clean art test
 
 # offline renderer for README art (links everything except main.c)
-tools/render: tools/render.c $(filter-out build/main.o,$(OBJ)) build/stub.o
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
+tools/render$(EXE): tools/render.c $(filter-out build/main.o,$(OBJ)) build/stub.o
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
+
+tests/test_core$(EXE): tests/test_core.c $(filter-out build/main.o,$(OBJ)) build/stub.o
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
+
+test: tests/test_core$(EXE)
+	./tests/test_core$(EXE)
 
 build/stub.o: tools/stub.c src/wellide.h | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<

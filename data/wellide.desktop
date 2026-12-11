@@ -10,5 +10,5 @@ Icon=wellide
 Terminal=false
 Categories=Network;
 Keywords=vpn;proxy;sing-box;vless;hiddify;
-StartupWMClass=wellide
+StartupWMClass=io.github.wellbou.wellide
 MimeType=x-scheme-handler/wellide;

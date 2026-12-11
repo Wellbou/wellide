@@ -432,7 +432,7 @@ static void sketch_arms(cairo_t *cr, Vortex *v, const Frame *f)
             arm_point(v, f, k, 4, t, &x, &y, &w);
             double dx = x - f->cx, dy = y - f->cy, d = hypot(dx, dy);
             double o = w * 0.55 + f->S * 0.006;
-            x += dx / d * o; y += dy / d * o;
+            if (d > 1e-6) { x += dx / d * o; y += dy / d * o; }
             if (i) cairo_line_to(cr, x, y); else cairo_move_to(cr, x, y);
         }
         cairo_stroke(cr);
@@ -758,6 +758,7 @@ static void cached(cairo_t *cr, cairo_surface_t **slot, PaintFn fn, Vortex *v, c
 
 static void paint(cairo_t *cr, Vortex *v, double W, double H, gboolean use_cache)
 {
+    if (W < 2 || H < 2) return;
     Frame f = { .W = W, .H = H, .S = MIN(W, H), .cx = floor(W / 2), .cy = floor(H / 2) };
     f.rb = f.S * 0.21;
     f.rin = f.rb * 1.30;
@@ -1061,7 +1062,6 @@ void vortex_set_label(GtkWidget *w, const char *text)
 
 static void change_state(Vortex *v, CoreState st, gboolean animate)
 {
-    CoreState prev = v->st;
     v->st = st;
     if (!animate) {
         v->ph = PH_IDLE; v->g = 0; v->pending_switch = FALSE;
@@ -1070,8 +1070,7 @@ static void change_state(Vortex *v, CoreState st, gboolean animate)
         return;
     }
     gboolean settled = st == ST_ON || st == ST_OFF;
-    gboolean failed = prev == ST_STARTING && st == ST_OFF;
-    if (settled) v->pending_switch = !failed;
+    if (settled) v->pending_switch = (st == ST_ON) != v->shown_on;
     if (v->ph == PH_IDLE || v->ph == PH_RELEASE) enter(v, PH_GATHER, now_us());
 }
 

@@ -26,6 +26,14 @@ static char *profiles_dir(void)
     return pd;
 }
 
+static gboolean valid_profile_id(const char *id)
+{
+    if (!id || !*id) return FALSE;
+    for (const char *c = id; *c; c++)
+        if (!g_ascii_isalnum(*c) && *c != '-' && *c != '_') return FALSE;
+    return TRUE;
+}
+
 static char *body_path(const char *id)
 {
     g_autofree char *d = profiles_dir();
@@ -144,20 +152,20 @@ void profiles_load(void)
         if (!o) continue;   /* hand-edited file: skip anything that is not an object */
         Profile *p = g_new0(Profile, 1);
         p->id = g_strdup(json_object_get_string_member_with_default(o, "id", ""));
+        if (!valid_profile_id(p->id)) { profile_free(p); continue; }
         p->name = g_strdup(json_object_get_string_member_with_default(o, "name", "Profile"));
         const char *url = json_object_get_string_member_with_default(o, "url", NULL);
         p->url = url ? g_strdup(url) : NULL;
-        p->upload = json_object_get_int_member_with_default(o, "upload", 0);
-        p->download = json_object_get_int_member_with_default(o, "download", 0);
-        p->total = json_object_get_int_member_with_default(o, "total", 0);
-        p->expire = json_object_get_int_member_with_default(o, "expire", 0);
-        p->updated = json_object_get_int_member_with_default(o, "updated", 0);
-        p->interval_h = json_object_get_int_member_with_default(o, "interval", 12);
+        p->upload = MAX(0, json_object_get_int_member_with_default(o, "upload", 0));
+        p->download = MAX(0, json_object_get_int_member_with_default(o, "download", 0));
+        p->total = MAX(0, json_object_get_int_member_with_default(o, "total", 0));
+        p->expire = MAX(0, json_object_get_int_member_with_default(o, "expire", 0));
+        p->updated = MAX(0, json_object_get_int_member_with_default(o, "updated", 0));
+        p->interval_h = CLAMP((int)json_object_get_int_member_with_default(o, "interval", 12), 1, 8760);
         g_autofree char *bp = body_path(p->id);
         g_autofree char *body = NULL;
         g_file_get_contents(bp, &body, NULL, NULL);
         profile_set_body(p, body);
-        if (!*p->id) { profile_free(p); continue; }
         g_ptr_array_add(PROFILES, p);
     }
 }
@@ -186,7 +194,7 @@ static void parse_userinfo(Profile *p, const char *h)
         if (!e) continue;
         *e = 0;
         g_strstrip(kv[i]);
-        gint64 v = g_ascii_strtoll(e + 1, NULL, 10);
+        gint64 v = MAX(0, g_ascii_strtoll(e + 1, NULL, 10));
         if (!strcmp(kv[i], "upload")) p->upload = v;
         else if (!strcmp(kv[i], "download")) p->download = v;
         else if (!strcmp(kv[i], "total")) p->total = v;
@@ -206,16 +214,103 @@ static char *header_title(SoupMessageHeaders *h)
             g_free(raw);
             if (g_utf8_validate(r, -1, NULL)) return r;
             g_free(r);
-        } else return g_strdup(t);
+        } else if (g_utf8_validate(t, -1, NULL)) {
+            return g_strdup(t);
+        }
     }
     const char *cd = soup_message_headers_get_one(h, "content-disposition");
     const char *fn = cd ? strstr(cd, "filename=") : NULL;
     if (fn) {
-        char *r = g_strdup(fn + 9);
+        fn += 9;
+        size_t len = strcspn(fn, ";\r\n");
+        char *r = g_strndup(fn, len);
         g_strdelimit(r, "\"", ' ');
-        return g_strstrip(r);
+        g_strstrip(r);
+        if (*r && g_utf8_validate(r, -1, NULL)) return r;
+        g_free(r);
     }
     return NULL;
+}
+
+typedef void (*HttpBoundedCb)(GBytes *bytes, guint status, const char *err, gpointer ud);
+
+typedef struct {
+    SoupMessage *msg;
+    GInputStream *stream;
+    GByteArray *buf;
+    guint8 chunk[32768];
+    gsize limit;
+    guint status;
+    HttpBoundedCb cb;
+    gpointer ud;
+} HttpBounded;
+
+static void http_bounded_free(HttpBounded *hb)
+{
+    if (hb->stream) g_object_unref(hb->stream);
+    if (hb->buf) g_byte_array_unref(hb->buf);
+    if (hb->msg) g_object_unref(hb->msg);
+    g_free(hb);
+}
+
+static void http_bounded_read_next(HttpBounded *hb);
+
+static void on_http_chunk(GObject *src, GAsyncResult *res, gpointer ud)
+{
+    HttpBounded *hb = ud;
+    GError *err = NULL;
+    gssize n = g_input_stream_read_finish(G_INPUT_STREAM(src), res, &err);
+    if (n < 0) {
+        hb->cb(NULL, hb->status, err ? err->message : "read error", hb->ud);
+        g_clear_error(&err);
+        http_bounded_free(hb);
+        return;
+    }
+    if (n == 0) {
+        g_autoptr(GBytes) b = g_byte_array_free_to_bytes(g_steal_pointer(&hb->buf));
+        hb->cb(b, hb->status, NULL, hb->ud);
+        http_bounded_free(hb);
+        return;
+    }
+    if (hb->buf->len + (gsize)n > hb->limit) {
+        hb->cb(NULL, hb->status, N_("ответ сервера слишком большой", "server response too large"), hb->ud);
+        http_bounded_free(hb);
+        return;
+    }
+    g_byte_array_append(hb->buf, hb->chunk, (guint)n);
+    http_bounded_read_next(hb);
+}
+
+static void http_bounded_read_next(HttpBounded *hb)
+{
+    g_input_stream_read_async(hb->stream, hb->chunk, sizeof(hb->chunk), G_PRIORITY_DEFAULT, NULL, on_http_chunk, hb);
+}
+
+static void on_http_open(GObject *src, GAsyncResult *res, gpointer ud)
+{
+    HttpBounded *hb = ud;
+    GError *err = NULL;
+    hb->stream = soup_session_send_finish(SOUP_SESSION(src), res, &err);
+    hb->status = soup_message_get_status(hb->msg);
+    if (!hb->stream || hb->status != 200) {
+        g_autofree char *msg = err ? g_strdup(err->message) : g_strdup_printf("HTTP %u", hb->status);
+        g_clear_error(&err);
+        hb->cb(NULL, hb->status, msg, hb->ud);
+        http_bounded_free(hb);
+        return;
+    }
+    hb->buf = g_byte_array_new();
+    http_bounded_read_next(hb);
+}
+
+static void http_get_bounded(SoupMessage *msg, int prio, gsize limit, HttpBoundedCb cb, gpointer ud)
+{
+    HttpBounded *hb = g_new0(HttpBounded, 1);
+    hb->msg = msg;
+    hb->limit = limit;
+    hb->cb = cb;
+    hb->ud = ud;
+    soup_session_send_async(HTTP, msg, prio, NULL, on_http_open, hb);
 }
 
 /* A request is tracked by profile id, never by pointer: the user can
@@ -242,7 +337,10 @@ static void fetch_done(Fetch *f)
 static void finish_profile(Fetch *f, const char *body, SoupMessageHeaders *h)
 {
     Profile *p = f->is_new ? f->owned : profile_by_id(f->id);
-    if (!p) return;   /* deleted while the request was in flight */
+    if (!p) {
+        f->cb(NULL, NULL, f->ud);   /* deleted while the request was in flight */
+        return;
+    }
     g_autoptr(GPtrArray) test = links_parse(body);
     if (test->len == 0) {
         f->cb(NULL, N_("в подписке не нашлось поддерживаемых серверов", "no supported servers in this subscription"), f->ud);
@@ -252,13 +350,22 @@ static void finish_profile(Fetch *f, const char *body, SoupMessageHeaders *h)
     if (h) {
         parse_userinfo(p, soup_message_headers_get_one(h, "subscription-userinfo"));
         const char *iv = soup_message_headers_get_one(h, "profile-update-interval");
-        if (iv && atoi(iv) > 0) p->interval_h = atoi(iv);
+        if (iv) {
+            gint64 iv_v = g_ascii_strtoll(iv, NULL, 10);
+            if (iv_v > 0) p->interval_h = (int)CLAMP(iv_v, 1, 8760);
+        }
         g_autofree char *title = header_title(h);
         if (title && f->is_new) { g_free(p->name); p->name = g_steal_pointer(&title); }
     }
     p->updated = g_get_real_time() / G_USEC_PER_SEC;
     g_autofree char *bp = body_path(p->id);
-    g_file_set_contents_full(bp, body, -1, G_FILE_SET_CONTENTS_CONSISTENT, 0600, NULL);
+    GError *we = NULL;
+    if (!g_file_set_contents_full(bp, body, -1, G_FILE_SET_CONTENTS_CONSISTENT, 0600, &we)) {
+        f->cb(NULL, we ? we->message : N_("не удалось сохранить профиль", "could not save profile"), f->ud);
+        g_clear_error(&we);
+        if (f->is_new) profile_free(p);
+        return;
+    }
     profile_set_body(p, body);
     if (f->is_new) {
         g_ptr_array_add(PROFILES, p);
@@ -272,25 +379,25 @@ static void finish_profile(Fetch *f, const char *body, SoupMessageHeaders *h)
     f->cb(p->id, NULL, f->ud);
 }
 
-static void on_fetched(GObject *src, GAsyncResult *res, gpointer data)
+static void on_fetched(GBytes *bytes, guint status, const char *err, gpointer data)
 {
     Fetch *f = data;
-    GError *err = NULL;
-    GBytes *bytes = soup_session_send_and_read_finish(SOUP_SESSION(src), res, &err);
-    guint status = soup_message_get_status(f->msg);
-    if (err || status != 200) {
-        g_autofree char *e = err ? g_strdup(err->message) : g_strdup_printf("HTTP %u", status);
-        f->cb(NULL, e, f->ud);
+    if (err || !bytes || status != 200) {
+        f->cb(NULL, err ? err : N_("ошибка загрузки", "download failed"), f->ud);
         if (f->is_new) profile_free(f->owned);
     } else {
         gsize n = 0;
         const char *d = g_bytes_get_data(bytes, &n);
-        g_autofree char *body = g_strndup(d, n);
-        finish_profile(f, body, soup_message_get_response_headers(f->msg));
+        if (n > 0 && d && memchr(d, '\0', n)) {
+            f->cb(NULL, N_("некорректный (бинарный) ответ подписки", "invalid (binary) subscription response"), f->ud);
+            if (f->is_new) profile_free(f->owned);
+        } else {
+            g_autofree char *raw = (n > 0 && d) ? g_strndup(d, n) : g_strdup("");
+            g_autofree char *body = g_utf8_validate(raw, -1, NULL)
+                ? g_steal_pointer(&raw) : g_utf8_make_valid(raw, (gssize)n);
+            finish_profile(f, body, soup_message_get_response_headers(f->msg));
+        }
     }
-    if (bytes) g_bytes_unref(bytes);
-    g_clear_error(&err);
-    g_object_unref(f->msg);
     fetch_done(f);
 }
 
@@ -304,7 +411,7 @@ static void fetch(Fetch *f)
         return;
     }
     soup_message_headers_replace(soup_message_get_request_headers(f->msg), "User-Agent", SUB_UA);
-    soup_session_send_and_read_async(HTTP, f->msg, G_PRIORITY_DEFAULT, NULL, on_fetched, f);
+    http_get_bounded(f->msg, G_PRIORITY_DEFAULT, 16 * 1024 * 1024, on_fetched, f);
 }
 
 void profile_add_async(const char *input, ProfileDoneCb cb, gpointer ud)
@@ -383,22 +490,19 @@ gboolean rules_available(const char *region, gboolean *geoip, gboolean *geosite)
     return *geoip || *geosite;
 }
 
-static void on_rule(GObject *src, GAsyncResult *res, gpointer data)
+static void on_rule(GBytes *b, guint status, const char *err, gpointer data)
 {
     char *name = data;
-    GError *err = NULL;
-    GBytes *b = soup_session_send_and_read_finish(SOUP_SESSION(src), res, &err);
     gsize n = 0;
     const char *d = b ? g_bytes_get_data(b, &n) : NULL;
     /* .srs files start with the "SRS" magic */
-    if (!err && n > 3 && !memcmp(d, "SRS", 3)) {
+    if (!err && status == 200 && n > 3 && !memcmp(d, "SRS", 3)) {
         g_autofree char *p = rules_path(name);
-        g_file_set_contents(p, d, n, NULL);
-        S.rules_updated = g_get_real_time() / G_USEC_PER_SEC;
-        settings_save();
+        if (g_file_set_contents_full(p, d, (gssize)n, G_FILE_SET_CONTENTS_CONSISTENT, 0600, NULL)) {
+            S.rules_updated = g_get_real_time() / G_USEC_PER_SEC;
+            settings_save();
+        }
     }
-    if (b) g_bytes_unref(b);
-    g_clear_error(&err);
     g_free(name);
 }
 
@@ -406,12 +510,13 @@ static void fetch_rule(const char *repo, const char *name, gboolean force)
 {
     gint64 now = g_get_real_time() / G_USEC_PER_SEC;
     g_autofree char *p = rules_path(name);
-    if (!force && g_file_test(p, G_FILE_TEST_EXISTS) && now - S.rules_updated < 7 * 86400) return;
+    GStatBuf st;
+    if (!force && g_stat(p, &st) == 0 && (now - (gint64)st.st_mtime) < 7 * 86400) return;
     g_autofree char *url = g_strdup_printf(
         "https://raw.githubusercontent.com/SagerNet/%s/rule-set/%s.srs", repo, name);
     SoupMessage *m = soup_message_new("GET", url);
-    soup_session_send_and_read_async(HTTP, m, G_PRIORITY_LOW, NULL, on_rule, g_strdup(name));
-    g_object_unref(m);
+    if (!m) return;
+    http_get_bounded(m, G_PRIORITY_LOW, 32 * 1024 * 1024, on_rule, g_strdup(name));
 }
 
 void rules_update_async(gboolean force)

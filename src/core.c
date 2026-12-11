@@ -3,18 +3,40 @@
 #include "wellide.h"
 #include <gio/gio.h>
 #include <string.h>
-#ifndef G_OS_WIN32
+#ifdef G_OS_WIN32
+#include <windows.h>
+#include <shellapi.h>
+#include <sddl.h>
+#include <gio/gwin32inputstream.h>
+#else
 #include <signal.h>
+#include <sys/stat.h>
 #include <sys/xattr.h>
 #endif
 
 #define TEST_URL "https://www.gstatic.com/generate_204"
 
+#ifdef G_OS_WIN32
+static HANDLE win_proc;
+static DWORD win_pid;
+static HANDLE win_helper_pipe = INVALID_HANDLE_VALUE;
+static guint win_child_watch;
+static gboolean win_using_helper;
+#else
 static GSubprocess *proc;
+#endif
 static CoreState state = ST_OFF;
 static SoupSession *api;          /* local API, never proxied */
 static GCancellable *traffic_cancel;
+static GCancellable *run_cancel;
 static guint ready_poll;
+static guint traffic_retry_id;
+static guint ping_gen;
+static guint run_gen;
+static gboolean proc_exited;
+static gboolean stdout_open;
+static int active_port = 12400;
+static int active_api_port = 12409;
 static int ready_tries;
 static GString *last_err;          /* tail of core output, for error reports */
 static gboolean restart_pending;
@@ -44,21 +66,265 @@ static SoupSession *api_session(void)
 
 static char *api_url(const char *path)
 {
-    return g_strdup_printf("http://127.0.0.1:%d%s", S.api_port, path);
+    return g_strdup_printf("http://127.0.0.1:%d%s", active_api_port, path);
 }
 
 /* ---------- core binary / TUN permissions ----------
  * Linux: TUN needs CAP_NET_ADMIN. We keep a private copy of sing-box with
  * that capability (installed by install.sh or the settings button), so
  * Wellide itself never runs as root.
- * Windows: the installer ships sing-box.exe + wintun.dll next to
- * wellide.exe and the app runs elevated (manifest), so TUN just works. */
+ * Windows: GUI runs asInvoker; Proxy/Local run directly, TUN launches an
+ * elevated --tun-helper child over a Named Pipe with Job Object cleanup. */
 
 #ifdef G_OS_WIN32
+static char *win_exe_path(void)
+{
+    wchar_t wbuf[MAX_PATH * 4];
+    DWORD n = GetModuleFileNameW(NULL, wbuf, G_N_ELEMENTS(wbuf));
+    if (n == 0 || n >= G_N_ELEMENTS(wbuf)) return NULL;
+    return g_utf16_to_utf8((const gunichar2 *)wbuf, -1, NULL, NULL, NULL);
+}
+
 static char *exe_dir(void)
 {
-    g_autofree char *d = g_win32_get_package_installation_directory_of_module(NULL);
-    return g_build_filename(d, "bin", NULL);
+    g_autofree char *exe = win_exe_path();
+    if (exe) return g_path_get_dirname(exe);
+    return g_win32_get_package_installation_directory_of_module(NULL);
+}
+
+static char *find_bundled_singbox(void)
+{
+    g_autofree char *d = exe_dir();
+    if (!d) return NULL;
+    char *p = g_build_filename(d, "sing-box.exe", NULL);
+    if (g_file_test(p, G_FILE_TEST_EXISTS)) return p;
+    g_free(p);
+    p = g_build_filename(d, "bin", "sing-box.exe", NULL);
+    if (g_file_test(p, G_FILE_TEST_EXISTS)) return p;
+    g_free(p);
+    return NULL;
+}
+
+static gboolean win_wintun_present(void)
+{
+    const char *sb = core_bin();
+    if (sb) {
+        g_autofree char *sbd = g_path_get_dirname(sb);
+        g_autofree char *wt = g_build_filename(sbd, "wintun.dll", NULL);
+        if (g_file_test(wt, G_FILE_TEST_EXISTS)) return TRUE;
+    }
+    g_autofree char *d = exe_dir();
+    if (d) {
+        g_autofree char *wt = g_build_filename(d, "wintun.dll", NULL);
+        if (g_file_test(wt, G_FILE_TEST_EXISTS)) return TRUE;
+    }
+    g_autofree char *in_path = g_find_program_in_path("wintun.dll");
+    if (in_path) return TRUE;
+    const char *sys = g_getenv("SystemRoot");
+    if (sys) {
+        g_autofree char *sw = g_build_filename(sys, "System32", "wintun.dll", NULL);
+        if (g_file_test(sw, G_FILE_TEST_EXISTS)) return TRUE;
+    }
+    return FALSE;
+}
+
+static gboolean win_is_elevated(void)
+{
+    HANDLE tok = NULL;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return FALSE;
+    TOKEN_ELEVATION elev = { 0 };
+    DWORD sz = 0;
+    BOOL ok = GetTokenInformation(tok, TokenElevation, &elev, sizeof(elev), &sz);
+    CloseHandle(tok);
+    return ok && elev.TokenIsElevated != 0;
+}
+
+static HANDLE win_ensure_job(void)
+{
+    static HANDLE job;
+    if (job) return job;
+    job = CreateJobObjectW(NULL, NULL);
+    if (job) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli = { 0 };
+        jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(job, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
+    }
+    return job;
+}
+
+static BOOL WINAPI win_ignore_ctrl(DWORD type)
+{
+    (void)type;
+    return TRUE;
+}
+
+static void win_ctrl_break(DWORD pid)
+{
+    if (!pid) return;
+    FreeConsole();
+    if (AttachConsole(pid)) {
+        /* leave handler installed: GenerateConsoleCtrlEvent delivers asynchronously */
+        SetConsoleCtrlHandler(win_ignore_ctrl, TRUE);
+        GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid);
+        FreeConsole();
+    }
+}
+
+static gboolean win_spawn_singbox(const char *bin, const char *cfg_path, const char *cwd,
+                                  HANDLE *out_proc, DWORD *out_pid, HANDLE *out_pipe, GError **err)
+{
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+    HANDLE r_pipe = NULL, w_pipe = NULL;
+    if (!CreatePipe(&r_pipe, &w_pipe, &sa, 0)) {
+        g_set_error(err, G_IO_ERROR, G_IO_ERROR_FAILED, "CreatePipe failed (%lu)", GetLastError());
+        return FALSE;
+    }
+    SetHandleInformation(r_pipe, HANDLE_FLAG_INHERIT, 0);
+
+    HANDLE nul_in = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+
+    g_autofree char *cmd = g_strdup_printf("\"%s\" run -c \"%s\" --disable-color", bin, cfg_path);
+    g_autofree gunichar2 *wcmd = g_utf8_to_utf16(cmd, -1, NULL, NULL, NULL);
+    g_autofree gunichar2 *wcwd = cwd ? g_utf8_to_utf16(cwd, -1, NULL, NULL, NULL) : NULL;
+
+    SetEnvironmentVariableW(L"NO_COLOR", L"1");
+
+    STARTUPINFOW si = { 0 };
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdInput = (nul_in != INVALID_HANDLE_VALUE) ? nul_in : NULL;
+    si.hStdOutput = w_pipe;
+    si.hStdError = w_pipe;
+
+    PROCESS_INFORMATION pi = { 0 };
+    BOOL ok = CreateProcessW(NULL, (LPWSTR)wcmd, NULL, NULL, TRUE,
+                             CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP,
+                             NULL, (LPCWSTR)wcwd, &si, &pi);
+    DWORD le = ok ? 0 : GetLastError();
+    CloseHandle(w_pipe);
+    if (nul_in != INVALID_HANDLE_VALUE) CloseHandle(nul_in);
+
+    if (!ok) {
+        CloseHandle(r_pipe);
+        g_set_error(err, G_IO_ERROR, G_IO_ERROR_FAILED, "CreateProcessW failed (%lu)", le);
+        return FALSE;
+    }
+    HANDLE job = win_ensure_job();
+    if (job) AssignProcessToJobObject(job, pi.hProcess);
+    CloseHandle(pi.hThread);
+    *out_proc = pi.hProcess;
+    *out_pid = pi.dwProcessId;
+    *out_pipe = r_pipe;
+    return TRUE;
+}
+
+typedef struct {
+    HANDLE log_pipe;
+    HANDLE ctl_pipe;
+    HANDLE child_stdout;
+    HANDLE stop_evt;
+} HelperIo;
+
+static DWORD WINAPI helper_pump_thread(LPVOID ud)
+{
+    HelperIo *io = ud;
+    char buf[4096];
+    DWORD nread = 0, nwritten = 0;
+    while (ReadFile(io->child_stdout, buf, sizeof(buf), &nread, NULL) && nread > 0) {
+        if (!WriteFile(io->log_pipe, buf, nread, &nwritten, NULL)) break;
+    }
+    CloseHandle(io->child_stdout);
+    io->child_stdout = INVALID_HANDLE_VALUE;
+    return 0;
+}
+
+static DWORD WINAPI helper_ctrl_thread(LPVOID ud)
+{
+    HelperIo *io = ud;
+    char buf[64];
+    DWORD nread = 0;
+    while (ReadFile(io->ctl_pipe, buf, sizeof(buf) - 1, &nread, NULL) && nread > 0) {
+        buf[nread] = '\0';
+        if (strstr(buf, "STOP")) break;
+    }
+    SetEvent(io->stop_evt);
+    return 0;
+}
+
+int wl_win_tun_helper_main(int argc, char **argv)
+{
+    (void)argc; (void)argv;
+    g_auto(GStrv) wargv = g_win32_get_command_line();
+    if (!wargv || g_strv_length(wargv) < 7) return 2;
+    const char *log_name = wargv[2];
+    const char *ctl_name = wargv[3];
+    DWORD parent_pid = (DWORD)strtoul(wargv[4], NULL, 10);
+    const char *cwd = wargv[5];
+    const char *cfg = wargv[6];
+
+    g_autofree char *bin = find_bundled_singbox();
+    if (!bin) return 3;
+
+    g_autofree gunichar2 *wlog = g_utf8_to_utf16(log_name, -1, NULL, NULL, NULL);
+    g_autofree gunichar2 *wctl = g_utf8_to_utf16(ctl_name, -1, NULL, NULL, NULL);
+    HANDLE log_pipe = wlog ? CreateFileW((LPCWSTR)wlog, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL) : INVALID_HANDLE_VALUE;
+    HANDLE ctl_pipe = wctl ? CreateFileW((LPCWSTR)wctl, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL) : INVALID_HANDLE_VALUE;
+    if (log_pipe == INVALID_HANDLE_VALUE || ctl_pipe == INVALID_HANDLE_VALUE) {
+        if (log_pipe != INVALID_HANDLE_VALUE) CloseHandle(log_pipe);
+        if (ctl_pipe != INVALID_HANDLE_VALUE) CloseHandle(ctl_pipe);
+        return 4;
+    }
+
+    HANDLE parent = parent_pid ? OpenProcess(SYNCHRONIZE, FALSE, parent_pid) : NULL;
+    HANDLE stop_evt = CreateEventW(NULL, TRUE, FALSE, NULL);
+
+    HANDLE child_proc = NULL, child_out = NULL;
+    DWORD child_pid = 0;
+    GError *err = NULL;
+    if (!win_spawn_singbox(bin, cfg, cwd, &child_proc, &child_pid, &child_out, &err)) {
+        if (err) {
+            DWORD nw = 0;
+            g_autofree char *msg = g_strdup_printf("FATAL: %s\n", err->message);
+            WriteFile(log_pipe, msg, (DWORD)strlen(msg), &nw, NULL);
+            g_error_free(err);
+        }
+        if (parent) CloseHandle(parent);
+        CloseHandle(stop_evt);
+        CloseHandle(log_pipe);
+        CloseHandle(ctl_pipe);
+        return 5;
+    }
+
+    HelperIo io = { .log_pipe = log_pipe, .ctl_pipe = ctl_pipe, .child_stdout = child_out, .stop_evt = stop_evt };
+    HANDLE t_pump = CreateThread(NULL, 0, helper_pump_thread, &io, 0, NULL);
+    HANDLE t_ctrl = CreateThread(NULL, 0, helper_ctrl_thread, &io, 0, NULL);
+
+    HANDLE waits[3];
+    DWORD nw = 0;
+    waits[nw++] = child_proc;
+    waits[nw++] = stop_evt;
+    if (parent) waits[nw++] = parent;
+
+    DWORD res = WaitForMultipleObjects(nw, waits, FALSE, INFINITE);
+    if (res != WAIT_OBJECT_0) {
+        win_ctrl_break(child_pid);
+        if (WaitForSingleObject(child_proc, 4000) == WAIT_TIMEOUT)
+            TerminateProcess(child_proc, 1);
+    }
+
+    DWORD code = 0;
+    GetExitCodeProcess(child_proc, &code);
+    if (t_pump) { WaitForSingleObject(t_pump, 1500); CloseHandle(t_pump); }
+    CancelIoEx(ctl_pipe, NULL);
+    if (t_ctrl) { WaitForSingleObject(t_ctrl, 500); CloseHandle(t_ctrl); }
+    CloseHandle(child_proc);
+    if (parent) CloseHandle(parent);
+    CloseHandle(stop_evt);
+    CloseHandle(log_pipe);
+    CloseHandle(ctl_pipe);
+    return (int)code;
 }
 #endif
 
@@ -69,22 +335,61 @@ const char *core_bin(void)
     const char *env = g_getenv("WELLIDE_SINGBOX");
     if (env && *env) return bin = g_strdup(env);
 #ifdef G_OS_WIN32
-    g_autofree char *d = exe_dir();
-    bin = g_build_filename(d, "sing-box.exe", NULL);
-    if (!g_file_test(bin, G_FILE_TEST_EXISTS)) { g_free(bin); bin = g_strdup("sing-box.exe"); }
+    bin = find_bundled_singbox();
+    if (!bin) bin = g_find_program_in_path("sing-box.exe");
+    if (!bin) bin = g_strdup("sing-box.exe");
 #else
-    bin = g_find_program_in_path("sing-box");
-    if (!bin && g_file_test(WL_BUNDLED_CORE, G_FILE_TEST_IS_EXECUTABLE)) bin = g_strdup(WL_BUNDLED_CORE);
+    if (g_file_test(WL_BUNDLED_CORE, G_FILE_TEST_IS_EXECUTABLE)) bin = g_strdup(WL_BUNDLED_CORE);
     if (!bin && g_file_test(WL_TUN_BIN, G_FILE_TEST_IS_EXECUTABLE)) bin = g_strdup(WL_TUN_BIN);
+    if (!bin) bin = g_find_program_in_path("sing-box");
     if (!bin) bin = g_strdup("sing-box");
 #endif
     return bin;
 }
 
+#ifndef G_OS_WIN32
+static gboolean is_trusted_root_bin(const char *path)
+{
+    struct stat st;
+    if (!path || stat(path, &st) != 0) return FALSE;
+    return S_ISREG(st.st_mode) && st.st_uid == 0 && (st.st_mode & 0022) == 0 && (st.st_mode & 0111) != 0;
+}
+#endif
+
+static gboolean singbox_version_ok(const char *bin, char **found_ver)
+{
+    static GHashTable *cache;
+    if (!cache) cache = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+    const char *cached = g_hash_table_lookup(cache, bin);
+    if (!cached) {
+        g_autofree char *out = NULL;
+        const char *argv[] = { bin, "version", NULL };
+        if (g_spawn_sync(NULL, (char **)argv, NULL, G_SPAWN_SEARCH_PATH | G_SPAWN_STDERR_TO_DEV_NULL,
+                         NULL, NULL, &out, NULL, NULL, NULL) && out) {
+            const char *p = strstr(out, "sing-box version ");
+            if (p) {
+                p += 17;
+                size_t len = strcspn(p, " \r\n");
+                g_hash_table_insert(cache, g_strdup(bin), g_strndup(p, len));
+                cached = g_hash_table_lookup(cache, bin);
+            }
+        }
+    }
+    if (!cached) return TRUE;   /* unknown: let sing-box try */
+    if (found_ver) *found_ver = g_strdup(cached);
+    int maj = 0, min = 0;
+    if (sscanf(cached, "%d.%d", &maj, &min) == 2)
+        return maj > 1 || (maj == 1 && min >= 12);
+    return TRUE;
+}
+
 gboolean tun_ready(void)
 {
 #ifdef G_OS_WIN32
-    return TRUE;
+    const char *sb = core_bin();
+    g_autofree char *in_path = g_find_program_in_path("sing-box.exe");
+    gboolean has_sb = (sb && g_file_test(sb, G_FILE_TEST_EXISTS)) || in_path != NULL;
+    return has_sb && win_wintun_present();
 #else
     if (!g_file_test(WL_TUN_BIN, G_FILE_TEST_IS_EXECUTABLE)) return FALSE;
     return getxattr(WL_TUN_BIN, "security.capability", NULL, 0) > 0;
@@ -102,16 +407,18 @@ static void on_setup_done(GObject *src, GAsyncResult *res, gpointer ud)
     g_clear_error(&e);
     g_object_unref(src);
 }
-#endif
 
-#ifndef G_OS_WIN32
 /* polkit checks the groups of the *running* session, so a group freshly
  * added by setup would only work after logging in again. Each user who
  * runs setup therefore also gets a per-user rule that works immediately. */
 static const char POLKIT_GROUP_RULE[] =
     "// Wellide TUN: sing-box sets DNS on its tunnel via systemd-resolved\n"
     "polkit.addRule(function(action, subject) {\n"
-    "    if ((action.id.indexOf(\"org.freedesktop.resolve1.set-\") == 0 ||\n"
+    "    if ((action.id == \"org.freedesktop.resolve1.set-dns-servers\" ||\n"
+    "         action.id == \"org.freedesktop.resolve1.set-domains\" ||\n"
+    "         action.id == \"org.freedesktop.resolve1.set-default-route\" ||\n"
+    "         action.id == \"org.freedesktop.resolve1.set-dnssec\" ||\n"
+    "         action.id == \"org.freedesktop.resolve1.set-dns-over-tls\" ||\n"
     "         action.id == \"org.freedesktop.resolve1.revert\") &&\n"
     "        subject.local && subject.active && subject.isInGroup(\"wellide\"))\n"
     "        return polkit.Result.YES;\n"
@@ -122,27 +429,60 @@ static char *polkit_user_rule(const char *user)
     return g_strdup_printf(
         "// Wellide TUN for %s (works before re-login; see 49-wellide.rules)\n"
         "polkit.addRule(function(action, subject) {\n"
-        "    if ((action.id.indexOf(\"org.freedesktop.resolve1.set-\") == 0 ||\n"
+        "    if ((action.id == \"org.freedesktop.resolve1.set-dns-servers\" ||\n"
+        "         action.id == \"org.freedesktop.resolve1.set-domains\" ||\n"
+        "         action.id == \"org.freedesktop.resolve1.set-default-route\" ||\n"
+        "         action.id == \"org.freedesktop.resolve1.set-dnssec\" ||\n"
+        "         action.id == \"org.freedesktop.resolve1.set-dns-over-tls\" ||\n"
         "         action.id == \"org.freedesktop.resolve1.revert\") &&\n"
         "        subject.local && subject.active && subject.user == \"%s\")\n"
         "        return polkit.Result.YES;\n"
         "});", user, user);
 }
 
+static char *polkit_pkla_rule(const char *user)
+{
+    return g_strdup_printf(
+        "[Wellide TUN systemd-resolved]\n"
+        "Identity=unix-group:wellide;unix-user:%s\n"
+        "Action=org.freedesktop.resolve1.set-dns-servers;org.freedesktop.resolve1.set-domains;"
+        "org.freedesktop.resolve1.set-default-route;org.freedesktop.resolve1.set-dnssec;"
+        "org.freedesktop.resolve1.set-dns-over-tls;org.freedesktop.resolve1.revert\n"
+        "ResultAny=no\n"
+        "ResultInactive=no\n"
+        "ResultActive=yes\n", user);
+}
+
+static char *find_trusted_singbox(void)
+{
+    const char *candidates[] = {
+        WL_BUNDLED_CORE,
+        "/usr/bin/sing-box",
+        "/usr/sbin/sing-box",
+        "/usr/local/bin/sing-box",
+        NULL
+    };
+    for (int i = 0; candidates[i]; i++)
+        if (is_trusted_root_bin(candidates[i])) return g_strdup(candidates[i]);
+    g_autofree char *in_path = g_find_program_in_path("sing-box");
+    if (is_trusted_root_bin(in_path)) return g_steal_pointer(&in_path);
+    return NULL;
+}
 #endif
 
 void tun_setup_async(void)
 {
 #ifdef G_OS_WIN32
-    ui_on_tun_setup(TRUE, N_("TUN готов", "TUN is ready"));
+    gboolean ok = tun_ready();
+    ui_on_tun_setup(ok, ok ? N_("TUN готов", "TUN is ready")
+                           : N_("не найден sing-box.exe или wintun.dll", "sing-box.exe or wintun.dll not found"));
 #else
-    g_autofree char *sb = g_find_program_in_path("sing-box");
-    if (!sb && g_file_test(WL_BUNDLED_CORE, G_FILE_TEST_IS_EXECUTABLE)) sb = g_strdup(WL_BUNDLED_CORE);
-    if (!sb) { ui_on_tun_setup(FALSE, N_("sing-box не найден в PATH", "sing-box not found in PATH")); return; }
-    /* The capable copy is group-restricted (0750, the user's own group).
-     * The polkit rule lets members of "wellide" set DNS on the TUN link
-     * via systemd-resolved; polkit resolves groups from the user database,
-     * so it works without logging out. */
+    g_autofree char *sb = find_trusted_singbox();
+    if (!sb) {
+        ui_on_tun_setup(FALSE, N_("системный sing-box (owned by root) не найден",
+                                  "trusted root-owned sing-box not found"));
+        return;
+    }
     const char *user = g_get_user_name();
     /* user names are [a-z_][a-z0-9_-]*; refuse anything that could break quoting */
     for (const char *c = user; *c; c++)
@@ -150,19 +490,27 @@ void tun_setup_async(void)
             ui_on_tun_setup(FALSE, "bad user name"); return;
         }
     g_autofree char *urule = polkit_user_rule(user);
-    g_autofree char *script = g_strdup_printf(
-        "set -e; install -D -o root -g %u -m 0750 '%s' '%s'; "
-        "setcap cap_net_admin,cap_net_raw,cap_net_bind_service+ep '%s'; "
+    g_autofree char *pkla = polkit_pkla_rule(user);
+    const char *script =
+        "set -e; "
+        "getent group wellide >/dev/null || (command -v groupadd >/dev/null && groupadd -r wellide || addgroup -S wellide); "
+        "command -v usermod >/dev/null && usermod -aG wellide \"$3\" || adduser \"$3\" wellide; "
+        "install -D -o root -g wellide -m 0750 \"$1\" \"$2\"; "
+        "setcap cap_net_admin,cap_net_bind_service+ep \"$2\"; "
         "if [ -d /etc/polkit-1/rules.d ]; then "
-        "  getent group wellide >/dev/null || groupadd -r wellide; "
-        "  usermod -aG wellide '%s'; "
-        "  printf '%%s\\n' \"$0\" > /etc/polkit-1/rules.d/49-wellide.rules; "
-        "  printf '%%s\\n' \"$1\" > '/etc/polkit-1/rules.d/49-wellide-user-%s.rules'; "
-        "fi",
-        (unsigned)getgid(), sb, WL_TUN_BIN, WL_TUN_BIN, user, user);
+        "  printf '%s\\n' \"$4\" > /etc/polkit-1/rules.d/49-wellide.rules; "
+        "  chmod 0644 /etc/polkit-1/rules.d/49-wellide.rules; "
+        "  printf '%s\\n' \"$5\" > \"/etc/polkit-1/rules.d/49-wellide-user-$3.rules\"; "
+        "  chmod 0644 \"/etc/polkit-1/rules.d/49-wellide-user-$3.rules\"; "
+        "fi; "
+        "if [ -d /etc/polkit-1/localauthority/50-local.d ]; then "
+        "  printf '%s' \"$6\" > /etc/polkit-1/localauthority/50-local.d/49-wellide.pkla; "
+        "  chmod 0644 /etc/polkit-1/localauthority/50-local.d/49-wellide.pkla; "
+        "fi";
     GError *e = NULL;
     GSubprocess *p = g_subprocess_new(G_SUBPROCESS_FLAGS_NONE, &e,
-                                      "pkexec", "/bin/sh", "-c", script, POLKIT_GROUP_RULE, urule, NULL);
+                                      "pkexec", "/bin/sh", "-c", script, "wellide-tun-setup",
+                                      sb, WL_TUN_BIN, user, POLKIT_GROUP_RULE, urule, pkla, NULL);
     if (!p) { ui_on_tun_setup(FALSE, e->message); g_error_free(e); return; }
     g_subprocess_wait_check_async(p, NULL, on_setup_done, NULL);
 #endif
@@ -354,7 +702,7 @@ static char *build_config(Profile *p, GError **err)
       json_builder_add_string_value(b, "auto");
       for (guint i = 0; i < p->servers->len; i++) {
           Server *s = p->servers->pdata[i];
-          if (!s->separator) json_builder_add_string_value(b, s->tag);
+          if (!s->separator && s->ob) json_builder_add_string_value(b, s->tag);
       }
       json_builder_end_array(b);
       json_builder_set_member_name(b, "default"); json_builder_add_string_value(b, sel);
@@ -370,11 +718,11 @@ static char *build_config(Profile *p, GError **err)
           int foreign = 0;
           for (guint i = 0; i < p->servers->len; i++) {
               Server *s = p->servers->pdata[i];
-              if (!s->separator && !server_in_region(s)) foreign++;
+              if (!s->separator && s->ob && !server_in_region(s)) foreign++;
           }
           for (guint i = 0; i < p->servers->len; i++) {
               Server *s = p->servers->pdata[i];
-              if (s->separator || (S.auto_skip_region && foreign && server_in_region(s))) continue;
+              if (s->separator || !s->ob || (S.auto_skip_region && foreign && server_in_region(s))) continue;
               json_builder_add_string_value(b, s->tag);
           }
       }
@@ -471,7 +819,7 @@ static char *build_config(Profile *p, GError **err)
     json_builder_begin_object(b);
     json_builder_set_member_name(b, "clash_api");
     json_builder_begin_object(b);
-    g_autofree char *ctl = g_strdup_printf("127.0.0.1:%d", S.api_port);
+    g_autofree char *ctl = g_strdup_printf("127.0.0.1:%d", active_api_port);
     json_builder_set_member_name(b, "external_controller"); json_builder_add_string_value(b, ctl);
     json_builder_end_object(b);
     json_builder_end_object(b);
@@ -514,45 +862,25 @@ static char *strip_ansi(const char *s)
     return g_string_free(o, FALSE);
 }
 
-static void read_line(GDataInputStream *in);
-
-static void on_line(GObject *src, GAsyncResult *res, gpointer ud)
-{
-    GDataInputStream *in = G_DATA_INPUT_STREAM(src);
-    gsize n = 0;
-    g_autofree char *line = g_data_input_stream_read_line_finish_utf8(in, res, &n, NULL);
-    if (!line) { g_object_unref(in); return; }
-    g_autofree char *clean = strip_ansi(line);
-    ui_on_log(clean);
-    if (strstr(clean, "FATAL") || strstr(clean, "ERROR") || strstr(clean, "start service")) {
-        if (last_err->len > 2000) g_string_erase(last_err, 0, last_err->len - 1000);
-        g_string_append_printf(last_err, "%s\n", clean);
-    }
-    read_line(in);
-}
-
-static void read_line(GDataInputStream *in)
-{
-    g_data_input_stream_read_line_async(in, G_PRIORITY_LOW, NULL, on_line, NULL);
-}
-
-static void traffic_start(void);
+static void read_line(GDataInputStream *in, guint gen);
 
 static void stop_polls(void)
 {
     if (ready_poll) { g_source_remove(ready_poll); ready_poll = 0; }
+    if (traffic_retry_id) { g_source_remove(traffic_retry_id); traffic_retry_id = 0; }
     if (traffic_cancel) {
         g_cancellable_cancel(traffic_cancel);
         g_clear_object(&traffic_cancel);
     }
+    if (run_cancel) {
+        g_cancellable_cancel(run_cancel);
+        g_clear_object(&run_cancel);
+    }
 }
 
-static void on_core_exit(GObject *src, GAsyncResult *res, gpointer ud)
+static void finish_core_exit(void)
 {
-    GSubprocess *p = G_SUBPROCESS(src);
-    g_subprocess_wait_finish(p, res, NULL);
-    if (p != proc) { g_object_unref(p); return; }   /* stale instance */
-    g_clear_object(&proc);
+    if (!proc_exited || stdout_open) return;
     stop_polls();
     if (S.mode == MODE_PROXY || S.sysproxy_set) sysproxy_disable();
     ui_on_traffic(-1, -1);
@@ -578,6 +906,83 @@ static void on_core_exit(GObject *src, GAsyncResult *res, gpointer ud)
     }
 }
 
+static void on_line(GObject *src, GAsyncResult *res, gpointer ud)
+{
+    GDataInputStream *in = G_DATA_INPUT_STREAM(src);
+    guint gen = GPOINTER_TO_UINT(ud);
+    gsize n = 0;
+    GError *e = NULL;
+    g_autofree char *raw = g_data_input_stream_read_line_finish(in, res, &n, &e);
+    if (!raw) {
+        g_clear_error(&e);
+        g_object_unref(in);
+        if (gen == run_gen) {
+            stdout_open = FALSE;
+            finish_core_exit();
+        }
+        return;
+    }
+    if (gen == run_gen) {
+        g_autofree char *valid = g_utf8_make_valid(raw, (gssize)n);
+        g_autofree char *clean = strip_ansi(valid);
+        ui_on_log(clean);
+        if (strstr(clean, "FATAL") || strstr(clean, "ERROR") || strstr(clean, "start service")) {
+            if (last_err->len > 2000) g_string_erase(last_err, 0, last_err->len - 1000);
+            g_string_append_printf(last_err, "%s\n", clean);
+        }
+    }
+    read_line(in, gen);
+}
+
+static void read_line(GDataInputStream *in, guint gen)
+{
+    g_data_input_stream_read_line_async(in, G_PRIORITY_DEFAULT, NULL, on_line, GUINT_TO_POINTER(gen));
+}
+
+static void traffic_start(void);
+
+static gboolean eof_grace_timeout(gpointer ud)
+{
+    if (GPOINTER_TO_UINT(ud) == run_gen && proc_exited && stdout_open) {
+        stdout_open = FALSE;
+        finish_core_exit();
+    }
+    return G_SOURCE_REMOVE;
+}
+
+#ifdef G_OS_WIN32
+static void on_win_child_exit(GPid pid, gint status, gpointer ud)
+{
+    (void)status;
+    guint gen = GPOINTER_TO_UINT(ud);
+    g_spawn_close_pid(pid);
+    if (gen != run_gen) return;
+    win_child_watch = 0;
+    win_proc = NULL;
+    win_pid = 0;
+    win_using_helper = FALSE;
+    if (win_helper_pipe != INVALID_HANDLE_VALUE) {
+        CloseHandle(win_helper_pipe);
+        win_helper_pipe = INVALID_HANDLE_VALUE;
+    }
+    proc_exited = TRUE;
+    if (stdout_open) g_timeout_add(200, eof_grace_timeout, GUINT_TO_POINTER(gen));
+    finish_core_exit();
+}
+#else
+static void on_core_exit(GObject *src, GAsyncResult *res, gpointer ud)
+{
+    GSubprocess *p = G_SUBPROCESS(src);
+    g_subprocess_wait_finish(p, res, NULL);
+    guint gen = GPOINTER_TO_UINT(ud);
+    if (p != proc || gen != run_gen) { g_object_unref(p); return; }   /* stale instance */
+    g_clear_object(&proc);
+    proc_exited = TRUE;
+    if (stdout_open) g_timeout_add(200, eof_grace_timeout, GUINT_TO_POINTER(gen));
+    finish_core_exit();
+}
+#endif
+
 /* sing-box leaves urltest "now" at the first member until its first probe
  * round finishes, and that round can stall behind a dead server. Kick a
  * group delay test right away so "auto" picks a live server in ~5 s. */
@@ -585,7 +990,7 @@ static void kick_auto_test(void)
 {
     g_autofree char *u = api_url("/group/auto/delay?timeout=4000&url=" TEST_URL);
     SoupMessage *m = soup_message_new("GET", u);
-    soup_session_send_and_read_async(api_session(), m, G_PRIORITY_DEFAULT, NULL, on_ignore_early, m);
+    soup_session_send_and_read_async(api_session(), m, G_PRIORITY_DEFAULT, run_cancel, on_ignore_early, m);
 }
 
 static void on_ready_reply(GObject *src, GAsyncResult *res, gpointer ud)
@@ -597,7 +1002,7 @@ static void on_ready_reply(GObject *src, GAsyncResult *res, gpointer ud)
     g_object_unref(m);
     if (!ok || state != ST_STARTING) return;
     if (ready_poll) { g_source_remove(ready_poll); ready_poll = 0; }
-    if (S.mode == MODE_PROXY) sysproxy_enable(S.port);
+    if (S.mode == MODE_PROXY) sysproxy_enable(active_port);
     set_state(ST_ON, NULL);
     kick_auto_test();
     traffic_start();
@@ -616,9 +1021,94 @@ static gboolean poll_ready(gpointer ud)
     }
     g_autofree char *u = api_url("/version");
     SoupMessage *m = soup_message_new("GET", u);
-    soup_session_send_and_read_async(api_session(), m, G_PRIORITY_DEFAULT, NULL, on_ready_reply, m);
+    soup_session_send_and_read_async(api_session(), m, G_PRIORITY_DEFAULT, run_cancel, on_ready_reply, m);
     return G_SOURCE_CONTINUE;
 }
+
+#ifdef G_OS_WIN32
+typedef struct {
+    HANDLE log_pipe;
+    HANDLE ctl_pipe;
+    char *log_name;
+    char *ctl_name;
+    HANDLE proc_dup;
+    HANDLE done_evt;
+    volatile LONG cancelled;
+    guint gen;
+    gboolean ok;
+} WinPipeConn;
+
+static gboolean on_win_pipe_ready(gpointer ud)
+{
+    WinPipeConn *wc = ud;
+    if (!wc->ok || wc->gen != run_gen || state == ST_OFF) {
+        if (wc->ok && wc->gen == run_gen && state == ST_STOPPING && wc->ctl_pipe != INVALID_HANDLE_VALUE) {
+            DWORD nw = 0;
+            WriteFile(wc->ctl_pipe, "STOP\n", 5, &nw, NULL);
+        }
+        if (wc->log_pipe != INVALID_HANDLE_VALUE) CloseHandle(wc->log_pipe);
+        if (wc->ctl_pipe != INVALID_HANDLE_VALUE) CloseHandle(wc->ctl_pipe);
+        g_free(wc->log_name);
+        g_free(wc->ctl_name);
+        g_free(wc);
+        return G_SOURCE_REMOVE;
+    }
+    win_helper_pipe = wc->ctl_pipe;
+    GInputStream *raw = g_win32_input_stream_new(wc->log_pipe, TRUE);
+    GDataInputStream *in = g_data_input_stream_new(raw);
+    g_data_input_stream_set_newline_type(in, G_DATA_STREAM_NEWLINE_TYPE_ANY);
+    g_object_unref(raw);
+    stdout_open = TRUE;
+    read_line(in, wc->gen);
+    if (state == ST_STOPPING && win_helper_pipe != INVALID_HANDLE_VALUE) {
+        DWORD nw = 0;
+        WriteFile(win_helper_pipe, "STOP\n", 5, &nw, NULL);
+    }
+    g_free(wc->log_name);
+    g_free(wc->ctl_name);
+    g_free(wc);
+    return G_SOURCE_REMOVE;
+}
+
+static gpointer win_pipe_abort_thread(gpointer ud)
+{
+    WinPipeConn *wc = ud;
+    HANDLE waits[2] = { wc->done_evt, wc->proc_dup };
+    DWORD nw = wc->proc_dup ? 2 : 1;
+    DWORD r = WaitForMultipleObjects(nw, waits, FALSE, 10000);
+    if (r != WAIT_OBJECT_0 && InterlockedCompareExchange(&wc->cancelled, 1, 0) == 0) {
+        /* unblock synchronous ConnectNamedPipe if helper exited/stalled before connecting */
+        g_autofree gunichar2 *wlog = g_utf8_to_utf16(wc->log_name, -1, NULL, NULL, NULL);
+        g_autofree gunichar2 *wctl = g_utf8_to_utf16(wc->ctl_name, -1, NULL, NULL, NULL);
+        if (wlog) {
+            HANDLE d = CreateFileW((LPCWSTR)wlog, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+            if (d != INVALID_HANDLE_VALUE) CloseHandle(d);
+        }
+        if (wctl) {
+            HANDLE d = CreateFileW((LPCWSTR)wctl, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+            if (d != INVALID_HANDLE_VALUE) CloseHandle(d);
+        }
+    }
+    if (wc->proc_dup) CloseHandle(wc->proc_dup);
+    CloseHandle(wc->done_evt);
+    return NULL;
+}
+
+static gpointer win_pipe_connect_thread(gpointer ud)
+{
+    WinPipeConn *wc = ud;
+    GThread *abort_thr = g_thread_new("tun-pipe-abort", win_pipe_abort_thread, wc);
+    BOOL ok1 = ConnectNamedPipe(wc->log_pipe, NULL) || GetLastError() == ERROR_PIPE_CONNECTED;
+    BOOL ok2 = ok1 && !InterlockedCompareExchange(&wc->cancelled, 0, 0) &&
+               (ConnectNamedPipe(wc->ctl_pipe, NULL) || GetLastError() == ERROR_PIPE_CONNECTED);
+    wc->ok = ok1 && ok2 && !InterlockedCompareExchange(&wc->cancelled, 0, 0);
+    InterlockedExchange(&wc->cancelled, 1);
+    SetEvent(wc->done_evt);
+    g_thread_join(abort_thr);
+    g_idle_add(on_win_pipe_ready, wc);
+    return NULL;
+}
+#endif
 
 void core_start(void)
 {
@@ -633,13 +1123,28 @@ void core_start(void)
     const char *bin = core_bin();
     if (S.mode == MODE_TUN) {
         if (!tun_ready()) {
+#ifdef G_OS_WIN32
+            ui_on_state(ST_OFF, N_("не найден sing-box.exe или wintun.dll", "sing-box.exe or wintun.dll not found"));
+#else
             ui_on_state(ST_OFF, N_("для TUN нужны права: Настройки → «Выдать права для TUN»", "TUN needs permissions: Settings → “Grant TUN permissions”"));
+#endif
             return;
         }
 #ifndef G_OS_WIN32
         bin = WL_TUN_BIN;
 #endif
     }
+
+    g_autofree char *found_ver = NULL;
+    if (!singbox_version_ok(bin, &found_ver)) {
+        g_autofree char *msg = g_strdup_printf(
+            N_("нужен sing-box 1.12+, найден %s", "sing-box 1.12+ required, found %s"), found_ver);
+        ui_on_state(ST_OFF, msg);
+        return;
+    }
+
+    active_port = S.port;
+    active_api_port = (S.api_port != S.port) ? S.api_port : ((S.port == 65535) ? 65534 : S.port + 1);
 
     GError *e = NULL;
     g_autofree char *cfg = build_config(p, &e);
@@ -653,8 +1158,103 @@ void core_start(void)
         ui_on_state(ST_OFF, e->message); g_error_free(e); return;
     }
 
+    run_gen++;
+    proc_exited = FALSE;
+    stdout_open = FALSE;
+    if (run_cancel) { g_cancellable_cancel(run_cancel); g_clear_object(&run_cancel); }
+    run_cancel = g_cancellable_new();
     set_state(ST_STARTING, NULL);
     tot_up = tot_down = 0;
+
+#ifdef G_OS_WIN32
+    if (S.mode == MODE_TUN && !win_is_elevated()) {
+        g_autofree char *self = win_exe_path();
+        if (!self) {
+            set_state(ST_OFF, N_("не удалось определить путь к wellide.exe", "could not locate wellide.exe"));
+            return;
+        }
+        guint32 rnd = g_random_int();
+        g_autofree char *log_name = g_strdup_printf("\\\\.\\pipe\\wellide-tun-log-%lu-%u",
+                                                    (unsigned long)GetCurrentProcessId(), rnd);
+        g_autofree char *ctl_name = g_strdup_printf("\\\\.\\pipe\\wellide-tun-ctl-%lu-%u",
+                                                    (unsigned long)GetCurrentProcessId(), rnd);
+        g_autofree gunichar2 *wlog = g_utf8_to_utf16(log_name, -1, NULL, NULL, NULL);
+        g_autofree gunichar2 *wctl = g_utf8_to_utf16(ctl_name, -1, NULL, NULL, NULL);
+        PSECURITY_DESCRIPTOR sd = NULL;
+        SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, FALSE };
+        if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                L"D:(A;;GA;;;BA)(A;;GA;;;SY)(A;;GA;;;OW)", SDDL_REVISION_1, &sd, NULL))
+            sa.lpSecurityDescriptor = sd;
+
+        HANDLE log_pipe = wlog ? CreateNamedPipeW((LPCWSTR)wlog, PIPE_ACCESS_INBOUND,
+                                                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                                                1, 0, 65536, 0, &sa) : INVALID_HANDLE_VALUE;
+        HANDLE ctl_pipe = wctl ? CreateNamedPipeW((LPCWSTR)wctl, PIPE_ACCESS_OUTBOUND,
+                                                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                                                1, 4096, 0, 0, &sa) : INVALID_HANDLE_VALUE;
+        if (sd) LocalFree(sd);
+        if (log_pipe == INVALID_HANDLE_VALUE || ctl_pipe == INVALID_HANDLE_VALUE) {
+            if (log_pipe != INVALID_HANDLE_VALUE) CloseHandle(log_pipe);
+            if (ctl_pipe != INVALID_HANDLE_VALUE) CloseHandle(ctl_pipe);
+            set_state(ST_OFF, N_("не удалось создать канал для TUN", "could not create TUN pipe"));
+            return;
+        }
+
+        g_autofree char *params = g_strdup_printf("--tun-helper \"%s\" \"%s\" %lu \"%s\" \"%s\"",
+                                                  log_name, ctl_name, (unsigned long)GetCurrentProcessId(), dir, path);
+        g_autofree gunichar2 *wself = g_utf8_to_utf16(self, -1, NULL, NULL, NULL);
+        g_autofree gunichar2 *wparams = g_utf8_to_utf16(params, -1, NULL, NULL, NULL);
+        g_autofree gunichar2 *wcwd = g_utf8_to_utf16(dir, -1, NULL, NULL, NULL);
+
+        SHELLEXECUTEINFOW sei = { 0 };
+        sei.cbSize = sizeof(sei);
+        sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+        sei.lpVerb = L"runas";
+        sei.lpFile = (LPCWSTR)wself;
+        sei.lpParameters = (LPCWSTR)wparams;
+        sei.lpDirectory = (LPCWSTR)wcwd;
+        sei.nShow = SW_HIDE;
+        if (!ShellExecuteExW(&sei) || !sei.hProcess) {
+            DWORD le = GetLastError();
+            CloseHandle(log_pipe);
+            CloseHandle(ctl_pipe);
+            set_state(ST_OFF, le == ERROR_CANCELLED
+                ? N_("запуск TUN отменён (UAC)", "TUN launch cancelled (UAC)")
+                : N_("не удалось запросить права администратора", "could not request administrator privileges"));
+            return;
+        }
+        win_proc = sei.hProcess;
+        win_pid = 0;
+        win_using_helper = TRUE;
+        win_child_watch = g_child_watch_add((GPid)win_proc, on_win_child_exit, GUINT_TO_POINTER(run_gen));
+
+        WinPipeConn *wc = g_new0(WinPipeConn, 1);
+        wc->log_pipe = log_pipe;
+        wc->ctl_pipe = ctl_pipe;
+        wc->log_name = g_strdup(log_name);
+        wc->ctl_name = g_strdup(ctl_name);
+        wc->done_evt = CreateEventW(NULL, TRUE, FALSE, NULL);
+        DuplicateHandle(GetCurrentProcess(), win_proc, GetCurrentProcess(), &wc->proc_dup,
+                        SYNCHRONIZE, FALSE, 0);
+        wc->gen = run_gen;
+        g_thread_unref(g_thread_new("tun-pipe", win_pipe_connect_thread, wc));
+    } else {
+        HANDLE r_pipe = NULL;
+        if (!win_spawn_singbox(bin, path, dir, &win_proc, &win_pid, &r_pipe, &e)) {
+            set_state(ST_OFF, e->message);
+            g_error_free(e);
+            return;
+        }
+        win_using_helper = FALSE;
+        GInputStream *raw = g_win32_input_stream_new(r_pipe, TRUE);
+        GDataInputStream *in = g_data_input_stream_new(raw);
+        g_data_input_stream_set_newline_type(in, G_DATA_STREAM_NEWLINE_TYPE_ANY);
+        g_object_unref(raw);
+        stdout_open = TRUE;
+        read_line(in, run_gen);
+        win_child_watch = g_child_watch_add((GPid)win_proc, on_win_child_exit, GUINT_TO_POINTER(run_gen));
+    }
+#else
     GSubprocessLauncher *l = g_subprocess_launcher_new(
         G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_MERGE);
     g_subprocess_launcher_setenv(l, "NO_COLOR", "1", TRUE);
@@ -667,32 +1267,70 @@ void core_start(void)
         return;
     }
     GDataInputStream *in = g_data_input_stream_new(g_subprocess_get_stdout_pipe(proc));
-    read_line(in);
-    g_subprocess_wait_async(proc, NULL, on_core_exit, NULL);
+    g_data_input_stream_set_newline_type(in, G_DATA_STREAM_NEWLINE_TYPE_ANY);
+    stdout_open = TRUE;
+    read_line(in, run_gen);
+    g_subprocess_wait_async(proc, NULL, on_core_exit, GUINT_TO_POINTER(run_gen));
+#endif
     ready_tries = 0;
     ready_poll = g_timeout_add(250, poll_ready, NULL);
 }
 
 static gboolean force_kill(gpointer ud)
 {
-    GSubprocess *p = ud;
-    if (p == proc) g_subprocess_force_exit(p);
-    g_object_unref(p);
+    guint gen = GPOINTER_TO_UINT(ud);
+    if (gen != run_gen) return G_SOURCE_REMOVE;
+#ifdef G_OS_WIN32
+    if (win_proc) {
+        if (!win_using_helper) {
+            TerminateProcess(win_proc, 1);
+        } else {
+            /* helper hung or failed to exit in time: drop handle & reset UI state */
+            if (win_child_watch) { g_source_remove(win_child_watch); win_child_watch = 0; }
+            g_spawn_close_pid((GPid)win_proc);
+            win_proc = NULL;
+            win_pid = 0;
+            win_using_helper = FALSE;
+            if (win_helper_pipe != INVALID_HANDLE_VALUE) {
+                CloseHandle(win_helper_pipe);
+                win_helper_pipe = INVALID_HANDLE_VALUE;
+            }
+            proc_exited = TRUE;
+            stdout_open = FALSE;
+            finish_core_exit();
+        }
+    }
+#else
+    if (proc) g_subprocess_force_exit(proc);
+#endif
     return G_SOURCE_REMOVE;
 }
 
 void core_stop(void)
 {
+#ifdef G_OS_WIN32
+    if (!win_proc || state == ST_STOPPING) return;
+#else
     if (!proc || state == ST_STOPPING) return;
+#endif
     stop_polls();
     if (S.mode == MODE_PROXY || S.sysproxy_set) sysproxy_disable();
     set_state(ST_STOPPING, NULL);
 #ifdef G_OS_WIN32
-    g_subprocess_force_exit(proc);
+    if (win_using_helper) {
+        if (win_helper_pipe != INVALID_HANDLE_VALUE) {
+            DWORD nw = 0;
+            WriteFile(win_helper_pipe, "STOP\n", 5, &nw, NULL);
+        }
+        g_timeout_add_seconds(6, force_kill, GUINT_TO_POINTER(run_gen));
+    } else {
+        win_ctrl_break(win_pid);
+        g_timeout_add_seconds(4, force_kill, GUINT_TO_POINTER(run_gen));
+    }
 #else
     g_subprocess_send_signal(proc, SIGTERM);
+    g_timeout_add_seconds(4, force_kill, GUINT_TO_POINTER(run_gen));
 #endif
-    g_timeout_add_seconds(4, force_kill, g_object_ref(proc));
 }
 
 void core_restart(void)
@@ -729,41 +1367,41 @@ void core_select(const char *tag)
     SoupMessage *m = soup_message_new("PUT", u);
     /* build with json-glib: g_strescape would mangle UTF-8 (emoji flags) */
     g_autoptr(JsonBuilder) jb = json_builder_new();
-    if (!jb) return;
+    if (!jb) { g_object_unref(m); return; }
     json_builder_begin_object(jb);
     json_builder_set_member_name(jb, "name");
     json_builder_add_string_value(jb, tag);
     json_builder_end_object(jb);
     g_autoptr(JsonNode) jn = json_builder_get_root(jb);
     g_autofree char *body = json_to_string(jn, FALSE);
-    if (!body) return;
+    if (!body) { g_object_unref(m); return; }
     g_autoptr(GBytes) bb = g_bytes_new(body, strlen(body));
     soup_message_set_request_body_from_bytes(m, "application/json", bb);
-    soup_session_send_and_read_async(api_session(), m, G_PRIORITY_DEFAULT, NULL, on_ignore, m);
+    soup_session_send_and_read_async(api_session(), m, G_PRIORITY_DEFAULT, run_cancel, on_ignore, m);
     core_check_ip();
 }
 
 /* delay: via Clash API while running, plain TCP connect time otherwise.
  * core_test_all() feeds a queue with limited concurrency so a big list
  * doesn't stampede the network or the core. */
-typedef struct { char *tag; SoupMessage *m; gint64 t0; gboolean queued; } Delay;
+typedef struct { char *tag; SoupMessage *m; gint64 t0; gboolean queued; guint gen; } Delay;
 
 static GQueue ping_q = G_QUEUE_INIT;
 static int ping_inflight;
-static void test_one(const char *tag, gboolean queued);
+static void test_one(const char *tag, gboolean queued, guint gen);
 
 static void ping_pump(void)
 {
     while (ping_inflight < 6 && !g_queue_is_empty(&ping_q)) {
         g_autofree char *tag = g_queue_pop_head(&ping_q);
         ping_inflight++;
-        test_one(tag, TRUE);
+        test_one(tag, TRUE, ping_gen);
     }
 }
 
 static void delay_finish(Delay *d, int ms, gboolean tcp)
 {
-    ui_on_delay(d->tag, ms, tcp);
+    if (d->gen == ping_gen) ui_on_delay(d->tag, ms, tcp);
     if (d->queued) { ping_inflight--; ping_pump(); }
     if (d->m) g_object_unref(d->m);
     g_free(d->tag);
@@ -775,7 +1413,7 @@ static void on_delay(GObject *src, GAsyncResult *res, gpointer ud)
     Delay *d = ud;
     GBytes *b = soup_session_send_and_read_finish(SOUP_SESSION(src), res, NULL);
     int ms = 0;
-    if (b && soup_message_get_status(d->m) == 200) {
+    if (d->gen == ping_gen && b && soup_message_get_status(d->m) == 200) {
         g_autoptr(JsonParser) p = json_parser_new();
         gsize n;
         const char *data = g_bytes_get_data(b, &n);
@@ -796,18 +1434,19 @@ static void on_tcp(GObject *src, GAsyncResult *res, gpointer ud)
     delay_finish(d, ms, TRUE);
 }
 
-static void test_one(const char *tag, gboolean queued)
+static void test_one(const char *tag, gboolean queued, guint gen)
 {
     Delay *d = g_new0(Delay, 1);
     d->tag = g_strdup(tag);
     d->queued = queued;
+    d->gen = gen;
     if (state == ST_ON) {
         g_autofree char *esc = g_uri_escape_string(tag, NULL, FALSE);
         g_autofree char *path = g_strdup_printf("/proxies/%s/delay?timeout=5000&url=%s", esc, TEST_URL);
         g_autofree char *u = api_url(path);
         d->m = soup_message_new("GET", u);
         if (!d->m) { delay_finish(d, 0, FALSE); return; }
-        soup_session_send_and_read_async(api_session(), d->m, G_PRIORITY_DEFAULT, NULL, on_delay, d);
+        soup_session_send_and_read_async(api_session(), d->m, G_PRIORITY_DEFAULT, run_cancel, on_delay, d);
         return;
     }
     Server *s = profile_find_server(profile_active(), tag);
@@ -819,13 +1458,19 @@ static void test_one(const char *tag, gboolean queued)
     g_socket_client_connect_to_host_async(c, s->server, s->port, NULL, on_tcp, d);
 }
 
-void core_test_delay(const char *tag) { test_one(tag, FALSE); }
+void core_cancel_pings(void)
+{
+    ping_gen++;
+    while (!g_queue_is_empty(&ping_q)) g_free(g_queue_pop_head(&ping_q));
+}
+
+void core_test_delay(const char *tag) { test_one(tag, FALSE, ping_gen); }
 
 void core_test_all(void)
 {
     Profile *p = profile_active();
     if (!p) return;
-    while (!g_queue_is_empty(&ping_q)) g_free(g_queue_pop_head(&ping_q));
+    core_cancel_pings();
     for (guint i = 0; i < p->servers->len; i++) {
         Server *s = p->servers->pdata[i];
         if (s->separator) continue;
@@ -840,6 +1485,8 @@ static void read_traffic(GDataInputStream *in);
 
 static gboolean traffic_retry(gpointer ud)
 {
+    (void)ud;
+    traffic_retry_id = 0;
     traffic_start();
     return G_SOURCE_REMOVE;
 }
@@ -855,7 +1502,10 @@ static void on_traffic_line(GObject *src, GAsyncResult *res, gpointer ud)
         g_clear_error(&e);
         g_object_unref(in);
         /* stream dropped while still connected: reconnect */
-        if (!cancelled && state == ST_ON) g_timeout_add_seconds(1, traffic_retry, NULL);
+        if (!cancelled && state == ST_ON) {
+            if (traffic_retry_id) g_source_remove(traffic_retry_id);
+            traffic_retry_id = g_timeout_add_seconds(1, traffic_retry, NULL);
+        }
         return;
     }
     g_autoptr(JsonParser) p = json_parser_new();
@@ -876,11 +1526,17 @@ static void read_traffic(GDataInputStream *in)
 
 static void on_traffic_open(GObject *src, GAsyncResult *res, gpointer ud)
 {
-    GInputStream *s = soup_session_send_finish(SOUP_SESSION(src), res, NULL);
+    GError *e = NULL;
+    GInputStream *s = soup_session_send_finish(SOUP_SESSION(src), res, &e);
     g_object_unref(ud);
     if (!s) {
+        gboolean cancelled = e && g_error_matches(e, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+        g_clear_error(&e);
         /* the request can land before the API listens: reconnect */
-        if (state == ST_ON) g_timeout_add_seconds(1, traffic_retry, NULL);
+        if (!cancelled && state == ST_ON) {
+            if (traffic_retry_id) g_source_remove(traffic_retry_id);
+            traffic_retry_id = g_timeout_add_seconds(1, traffic_retry, NULL);
+        }
         return;
     }
     GDataInputStream *in = g_data_input_stream_new(s);
@@ -891,6 +1547,7 @@ static void on_traffic_open(GObject *src, GAsyncResult *res, gpointer ud)
 static void traffic_start(void)
 {
     if (state != ST_ON) return;
+    if (traffic_retry_id) { g_source_remove(traffic_retry_id); traffic_retry_id = 0; }
     if (traffic_cancel) { g_cancellable_cancel(traffic_cancel); g_object_unref(traffic_cancel); }
     traffic_cancel = g_cancellable_new();
     g_autofree char *u = api_url("/traffic");
@@ -940,7 +1597,7 @@ static void on_ip(GObject *src, GAsyncResult *res, gpointer ud)
 
 static void ip_request(int idx, guint gen)
 {
-    g_autofree char *proxy = g_strdup_printf("http://127.0.0.1:%d", S.port);
+    g_autofree char *proxy = g_strdup_printf("http://127.0.0.1:%d", active_port);
     GProxyResolver *pr = g_simple_proxy_resolver_new(proxy, NULL);
     SoupSession *s = soup_session_new_with_options("proxy-resolver", pr, "timeout", 10,
                                                    "user-agent", "curl/8", NULL);
@@ -949,7 +1606,7 @@ static void ip_request(int idx, guint gen)
     r->m = soup_message_new("GET", IP_URLS[idx]);
     r->idx = idx;
     r->gen = gen;
-    soup_session_send_and_read_async(s, r->m, G_PRIORITY_LOW, NULL, on_ip, r);
+    soup_session_send_and_read_async(s, r->m, G_PRIORITY_LOW, run_cancel, on_ip, r);
 }
 
 static gboolean do_check_ip(gpointer ud)

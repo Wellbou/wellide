@@ -1,8 +1,8 @@
-; Wellide installer (NSIS). Built by .github/workflows/release.yml
+; Wellide installer (NSIS). Built by .github/workflows/build.yml
 Unicode true
 !include "MUI2.nsh"
 !ifndef VERSION
-  !define VERSION "0.2.0"
+  !define VERSION "0.2.1"
 !endif
 Name "Wellide ${VERSION}"
 OutFile "wellide-${VERSION}-setup.exe"
@@ -22,8 +22,12 @@ SetCompressor /SOLID lzma
 !insertmacro MUI_LANGUAGE "Russian"
 
 Section "Wellide"
+  IfFileExists "$INSTDIR\bin\wellide.exe" 0 +3
+    nsExec::Exec '"$INSTDIR\bin\wellide.exe" --quit'
+    Sleep 800
   nsExec::Exec 'taskkill /F /IM wellide.exe'
   nsExec::Exec 'taskkill /F /IM sing-box.exe'
+  Sleep 300
   SetOutPath "$INSTDIR"
   File /r "dist\*.*"
   WriteRegStr HKLM "Software\Wellide" "InstallDir" "$INSTDIR"
@@ -43,8 +47,17 @@ Section "Wellide"
 SectionEnd
 
 Section "Uninstall"
+  IfFileExists "$INSTDIR\bin\wellide.exe" 0 +3
+    nsExec::Exec '"$INSTDIR\bin\wellide.exe" --quit'
+    Sleep 800
   nsExec::Exec 'taskkill /F /IM wellide.exe'
   nsExec::Exec 'taskkill /F /IM sing-box.exe'
+  Sleep 300
+  ; Reset system proxy only if it still points at local loopback from Wellide
+  ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Internet Settings" "ProxyServer"
+  StrCpy $1 $0 10
+  StrCmp $1 "127.0.0.1:" 0 +2
+    WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Internet Settings" "ProxyEnable" 0
   RMDir /r "$INSTDIR"
   Delete "$SMPROGRAMS\Wellide.lnk"
   Delete "$DESKTOP\Wellide.lnk"

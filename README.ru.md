@@ -25,10 +25,10 @@ curl -fsSL https://raw.githubusercontent.com/Wellbou/wellide/main/install.sh | s
 
 ## Возможности
 
-- **Подписки и ключи:** подписки `https://` (с остатком трафика и сроком), ключи `vless:// vmess:// trojan:// ss:// hy2:// tuic://`. Если оставить поле пустым, ссылка берётся из буфера обмена. Работают и ссылки вида `wellide://import/<url>`.
+- **Подписки и ключи:** подписки `http://` и `https://` (с остатком трафика и сроком), JSON-подписки `sing-box` (`{"outbounds":[...]}`), ключи `vless:// vmess:// trojan:// ss:// hy2:// hysteria2:// tuic://`. Если оставить поле пустым, ссылка берётся из буфера обмена. Работают и ссылки вида `wellide://import/<url>`.
 - **"Авто"** выбирает сервер с лучшим пингом и перепроверяет его каждые 2 минуты. Серверы в вашей стране пропускаются: они не помогают обойти гео-блокировки.
 - **Пинг обновляется сам:** без подключения это время TCP-соединения, с подключением - реальная задержка через сервер.
-- **Режимы:** TUN (весь трафик), системный прокси (KDE, GNOME, Windows) или только локальный порт (`127.0.0.1:12400`, HTTP и SOCKS5).
+- **Режимы:** TUN (весь трафик), системный прокси (KDE Plasma 5/6, GNOME, Windows) или только локальный порт (`127.0.0.1:12400`, HTTP и SOCKS5).
 - **Сайты напрямую:** можно включить для России, Ирана и Китая (по правилам sing-geoip и sing-geosite), а можно задать свой список доменов и IP, которые ходят без VPN.
 - **График трафика** и значок в трее. Интерфейс на русском и английском, язык берётся из системы.
 
@@ -65,6 +65,8 @@ line=#2a2a3a
 danger=#ff5277
 ink=#2a2240          ; второй цвет рукавов
 glow=#7c4dff         ; горящая кнопка, рукава, ореол
+rule-color=#c7d8f4   ; линейка тетради
+margin-color=#e05a5a ; красное поле тетради
 pixel=true           ; квадратные ступенчатые рамки
 ruled=false          ; тетрадная линовка
 outline=false        ; чернильные обводки и тени
@@ -90,7 +92,7 @@ file=midnight.css    ; любой GTK3 CSS, подключается после 
 ## Командная строка
 
 ```
-wellide [--hidden] [--import URL] [--connect|--disconnect|--toggle] [--status] [--quit]
+wellide [--hidden] [--import URL] [--connect|--disconnect|--toggle] [--status] [--quit] [--version] [--help]
 ```
 
 Если Wellide уже запущен, команда уходит в работающее окно. Удобно для скриптов и горячих клавиш.
@@ -98,10 +100,14 @@ wellide [--hidden] [--import URL] [--connect|--disconnect|--toggle] [--status] [
 ## Сборка
 
 ```sh
-# зависимости: gtk3 json-glib libsoup3 (+ libayatana-appindicator для трея)
+# зависимости сборки: gtk3 json-glib libsoup3 (+ libayatana-appindicator для трея)
+# зависимости запуска: sing-box (>= 1.12), glib-networking, ca-certificates, polkit/pkexec и libcap (для TUN)
 make && sudo make install
 
-# картинки для README: кадры анимации рисует рендерер самой программы
+# юнит-тесты
+make test
+
+# картинки для README: кадры анимации рисует рендерер самой программы (нужен python3-pillow)
 make tools/render
 tools/render void /tmp/frames 320 25 && tools/render --stills /tmp/stills
 WL_FRAMES=/tmp/frames WL_STILLS=/tmp/stills python3 tools/art.py

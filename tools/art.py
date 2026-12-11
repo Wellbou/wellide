@@ -115,9 +115,9 @@ def banner(lang="en"):
     stars = "".join(f'<rect x="{(i*137)%W}" y="{(i*71)%H}" width="3" height="3" fill="{GLOW}" opacity="{0.15+0.1*(i%4)}"/>'
                     for i in range(40))
     if lang == "ru":
-        l1, l2, l3 = "лёгкий VPN-клиент на sing-box", "GTK · Linux и Windows", "~125 МБ ОЗУ · TUN · подписки · автопинг"
+        l1, l2, l3 = "лёгкий VPN-клиент на sing-box", "GTK · Linux и Windows", "~128 МБ ОЗУ · TUN · подписки · автопинг"
     else:
-        l1, l2, l3 = "tiny sing-box VPN client", "GTK · Linux &amp; Windows", "~125 MB RAM · TUN · subscriptions · auto ping"
+        l1, l2, l3 = "tiny sing-box VPN client", "GTK · Linux &amp; Windows", "~128 MB RAM · TUN · subscriptions · auto ping"
     # text column starts at 320 and must end before W-30: 610 px available.
     # textLength pins the rendered width, so no font can push it past the edge.
     def t(y, size, col, txt, weight="400"):
@@ -133,35 +133,25 @@ def banner(lang="en"):
 {t(240, 17, "#6f5a7a", l3)}
 </svg>'''
 
-def pixel_text(s, x, y, px, col):
-    F = {"O": ["111", "101", "101", "101", "111"], "N": ["101", "111", "111", "111", "101"],
-         "F": ["111", "100", "110", "100", "100"]}
-    out, cx = [], x
-    for ch in s:
-        for r, row in enumerate(F[ch]):
-            for c, b in enumerate(row):
-                if b == "1": out.append(f'<rect x="{cx+c*px}" y="{y+r*px}" width="{px}" height="{px}" fill="{col}"/>')
-        cx += 4 * px
-    return "".join(out)
-
-def frames_svg(frame_dir, step=3, scale=0.75, dur=None, bg=BG, frames=None):
+def frames_svg(frame_dir, step=3, dur=None, bg=BG, frames=None):
     """Turn rendered PNG frames into a looping SVG (discrete frame switching).
     Pixel-art frames compress well as run-length rectangles per colour."""
     from PIL import Image
     files = sorted(f for f in os.listdir(frame_dir) if f.endswith(".png"))
     if frames: files = files[frames[0]:frames[1]]
     files = files[::step]
-    if not files: return ""
-    first = Image.open(os.path.join(frame_dir, files[0]))
-    W, H = first.size
+    if not files: return None
+    with Image.open(os.path.join(frame_dir, files[0])) as first:
+        W, H = first.size
     cell = 5   # tools/render uses S/56 → 5px cells at 320
     n = len(files)
     dur = dur or n * step / 25.0
     bgc = tuple(int(bg[i:i+2], 16) for i in (1, 3, 5))
     groups = []
     for k, f in enumerate(files):
-        im = Image.open(os.path.join(frame_dir, f)).convert("RGB")
-        px = im.load()
+        with Image.open(os.path.join(frame_dir, f)) as raw_im:
+            im = raw_im.convert("RGB")
+            px = im.load()
         runs = {}
         # sample the centre of each cell
         for gy in range(0, H // cell):
@@ -210,7 +200,8 @@ def themes_card(lang="en"):
         png = os.path.join(fd, f"{tid}.png")
         out.append(f'<g transform="translate({x},10)">')
         if os.path.exists(png):
-            b64 = base64.b64encode(open(png, "rb").read()).decode()
+            with open(png, "rb") as fp:
+                b64 = base64.b64encode(fp.read()).decode()
             out.append(f'<rect width="225" height="250" rx="10" fill="#000" opacity=".25"/>'
                        f'<image x="0" y="0" width="225" height="210" xlink:href="data:image/png;base64,{b64}"/>')
         out.append(f'<text x="112" y="238" text-anchor="middle" font-family="{FONT}" font-size="18" '
@@ -243,8 +234,10 @@ def main():
     write("data/icons/wellide-on.svg", icon_svg(on=True))
     write("docs/banner.svg", banner("en"))
     write("docs/banner.ru.svg", banner("ru"))
-    write("docs/themes.svg", themes_card("en"))
-    write("docs/themes.ru.svg", themes_card("ru"))
+    sd = os.environ.get("WL_STILLS")
+    if sd and os.path.isdir(sd):
+        write("docs/themes.svg", themes_card("en"))
+        write("docs/themes.ru.svg", themes_card("ru"))
     write("docs/ram.svg", ram_chart())
     fd = os.environ.get("WL_FRAMES")   # frames from: tools/render void $WL_FRAMES 320 25
     if fd and os.path.isdir(fd):

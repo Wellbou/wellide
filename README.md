@@ -27,10 +27,10 @@ The script installs the build dependencies and sing-box, builds Wellide, and gra
 
 ## Features
 
-- **Subscriptions and keys:** `https://` subscriptions (with traffic and expiry info), `vless:// vmess:// trojan:// ss:// hy2:// tuic://`. Leave the field empty to paste from the clipboard. `wellide://import/<url>` deep links also work.
+- **Subscriptions and keys:** `http://` and `https://` subscriptions (with traffic and expiry info), raw `sing-box` JSON (`{"outbounds":[...]}`), and `vless:// vmess:// trojan:// ss:// hy2:// hysteria2:// tuic://`. Leave the field empty to paste from the clipboard. `wellide://import/<url>` deep links also work.
 - **Auto** picks the server with the lowest ping and re-checks it every 2 minutes. It skips servers in your own country, since those can't get past geo-blocks.
 - **Automatic ping:** TCP connect time while offline, the real delay through the server once connected.
-- **Modes:** TUN (all traffic), system proxy (KDE, GNOME, Windows), or local port only (`127.0.0.1:12400`, HTTP and SOCKS5).
+- **Modes:** TUN (all traffic), system proxy (KDE Plasma 5/6, GNOME, Windows), or local port only (`127.0.0.1:12400`, HTTP and SOCKS5).
 - **Local sites go direct:** optional split routing for Russia, Iran and China, based on sing-geoip and sing-geosite rules - plus your own list of domains and IPs that bypass the VPN.
 - **Traffic graph** and a tray icon. The UI is in English and Russian, chosen from the system locale.
 
@@ -67,6 +67,8 @@ line=#2a2a3a
 danger=#ff5277
 ink=#2a2240          ; second arm colour
 glow=#7c4dff         ; lit button, arms, halo
+rule-color=#c7d8f4   ; notebook horizontal ruling
+margin-color=#e05a5a ; notebook margin line
 pixel=true           ; square, stepped borders
 ruled=false          ; notebook ruling
 outline=false        ; ink outlines + offset shadows
@@ -92,7 +94,7 @@ Measured on Arch with KDE, connected in TUN mode:
 ## Command line
 
 ```
-wellide [--hidden] [--import URL] [--connect|--disconnect|--toggle] [--status] [--quit]
+wellide [--hidden] [--import URL] [--connect|--disconnect|--toggle] [--status] [--quit] [--version] [--help]
 ```
 
 When Wellide is already running, the command goes to the running instance, so you can use these in scripts and hotkeys.
@@ -100,10 +102,14 @@ When Wellide is already running, the command goes to the running instance, so yo
 ## Build
 
 ```sh
-# deps: gtk3 json-glib libsoup3 (+ libayatana-appindicator for the tray)
+# build deps: gtk3 json-glib libsoup3 (+ libayatana-appindicator for the tray)
+# runtime deps: sing-box (>= 1.12), glib-networking, ca-certificates, polkit/pkexec & libcap (for TUN)
 make && sudo make install
 
-# README art: animation frames come from the app's own renderer
+# unit tests
+make test
+
+# README art: animation frames come from the app's own renderer (requires python3-pillow)
 make tools/render
 tools/render void /tmp/frames 320 25 && tools/render --stills /tmp/stills
 WL_FRAMES=/tmp/frames WL_STILLS=/tmp/stills python3 tools/art.py

@@ -3,7 +3,13 @@ wellide.exe
 build/
 tools/__pycache__/
 tools/render
+tools/render.exe
+tests/test_core
+tests/test_core.exe
 packaging/windows/dist/
+packaging/windows/*-setup.exe
+packaging/windows/*-portable.zip
+*.deb
 *.o
 # android port is far from ready (400 MB of cores + a keystore)
 android/

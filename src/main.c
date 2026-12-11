@@ -3,7 +3,11 @@
 #include "wellide.h"
 #include <string.h>
 #include <math.h>
-#ifndef G_OS_WIN32
+#ifdef G_OS_WIN32
+#include <windows.h>
+#include <shellapi.h>
+#include <stdio.h>
+#else
 #include <unistd.h>
 #endif
 #ifdef HAVE_APPINDICATOR
@@ -18,8 +22,12 @@ static gboolean have_tray;
 #ifdef HAVE_APPINDICATOR
 static AppIndicator *tray;
 static GtkWidget *tray_toggle;
+static guint sni_watch;
+static gboolean sni_present;
 #else
 static GtkStatusIcon *tray;
+static GtkWidget *si_menu;
+static GtkWidget *si_toggle;
 #endif
 
 /* home */
@@ -34,11 +42,13 @@ static GtkWidget *pr_list, *pr_entry, *pr_add;
 static GtkTextBuffer *log_buf;
 static int log_lines;
 /* settings */
-static GtkWidget *st_tun_btn, *st_tun_lbl, *st_themes, *st_sites_btn;
+static GtkWidget *st_tun_btn, *st_tun_lbl, *st_themes, *st_sites_btn, *st_port_e, *st_api_port_e;
 
 static gboolean quitting;
 static gboolean hold_taken;        /* the hold from on_activate */
+static gboolean cli_hidden;
 static guint ping_timer;
+static guint auto_update_timer;
 
 static void tray_update(void);
 #ifdef HAVE_APPINDICATOR
@@ -92,13 +102,13 @@ static guint toast_timer;
 static gboolean hide_toast(gpointer ud)
 {
     toast_timer = 0;
-    gtk_revealer_set_reveal_child(GTK_REVEALER(toast_rev), FALSE);
+    if (win && toast_rev) gtk_revealer_set_reveal_child(GTK_REVEALER(toast_rev), FALSE);
     return G_SOURCE_REMOVE;
 }
 
 void ui_toast(const char *msg)
 {
-    if (!toast_rev) return;
+    if (!win || !toast_rev || !toast_lbl) return;
     gtk_label_set_text(GTK_LABEL(toast_lbl), msg);
     gtk_revealer_set_reveal_child(GTK_REVEALER(toast_rev), TRUE);
     if (toast_timer) g_source_remove(toast_timer);
@@ -107,6 +117,7 @@ void ui_toast(const char *msg)
 
 static void apply_theme(void)
 {
+    if (!win || !css) return;
     const Theme *t = theme_current();
     g_autofree char *c = theme_css(t);
     gtk_css_provider_load_from_data(css, c, -1, NULL);
@@ -186,6 +197,22 @@ static const char *tray_icon(gboolean on)
 }
 
 static void tray_theme_changed(void) { tray_gen++; }
+#else
+static GdkPixbuf *tray_pixbuf(gboolean on)
+{
+    const Theme *t = theme_current();
+    GdkRGBA g;
+    if (!gdk_rgba_parse(&g, t->c[TC_GLOW])) gdk_rgba_parse(&g, "#ca31cc");
+    if (!on) {
+        double l = 0.3 * g.red + 0.59 * g.green + 0.11 * g.blue;
+        g.red = g.green = g.blue = 0.35 + l * 0.4;
+    }
+    g_autofree char *glow = gdk_rgba_to_string(&g);
+    cairo_surface_t *cs = vortex_icon_surface(16, 2, on ? "#6a4a7a" : "#5a5a5a", glow);
+    GdkPixbuf *pb = gdk_pixbuf_get_from_surface(cs, 0, 0, 32, 32);
+    cairo_surface_destroy(cs);
+    return pb;
+}
 #endif
 
 static void tray_update(void)
@@ -198,7 +225,13 @@ static void tray_update(void)
     app_indicator_set_icon_full(tray, tray_icon(st == ST_ON),
                                 st == ST_ON ? N_("Подключено", "Connected") : N_("Отключено", "Disconnected"));
 #else
-    gtk_status_icon_set_tooltip_text(tray, st == ST_ON ? "Wellide — ON" : "Wellide — OFF");
+    if (si_toggle)
+        gtk_menu_item_set_label(GTK_MENU_ITEM(si_toggle),
+            st == ST_ON ? N_("Отключиться", "Disconnect") : st == ST_OFF ? N_("Подключиться", "Connect") : "…");
+    g_autoptr(GdkPixbuf) pb = tray_pixbuf(st == ST_ON);
+    if (pb) gtk_status_icon_set_from_pixbuf(tray, pb);
+    gtk_status_icon_set_tooltip_text(tray,
+        st == ST_ON ? N_("Wellide — ВКЛ", "Wellide — ON") : N_("Wellide — ВЫКЛ", "Wellide — OFF"));
 #endif
 }
 
@@ -252,7 +285,7 @@ void ui_on_traffic(gint64 up, gint64 down)
 
 void ui_on_log(const char *line)
 {
-    if (!log_buf) return;
+    if (!win || !log_buf) return;
     GtkTextIter end;
     gtk_text_buffer_get_end_iter(log_buf, &end);
     gtk_text_buffer_insert(log_buf, &end, line, -1);
@@ -295,7 +328,7 @@ void ui_on_delay(const char *tag, int ms, gboolean tcp)
     /* the delay label lives in the row's object data, never in the Server:
      * servers are freed on profile updates before the rows are destroyed,
      * and a back-pointer would be written after the free */
-    if (!p_list) return;
+    if (!win || !p_list) return;
     GList *rows = gtk_container_get_children(GTK_CONTAINER(p_list));
     for (GList *l = rows; l; l = l->next) {
         const char *t = g_object_get_data(l->data, "tag");
@@ -357,8 +390,18 @@ static void on_connect(GtkButton *b, gpointer ud)
 
 static void on_vortex_click(void) { on_connect(NULL, NULL); }
 
+static const char *srv_word(int n)
+{
+    if (!WL_RU) return n == 1 ? "server" : "servers";
+    int a = n % 10, b = n % 100;
+    if (a == 1 && b != 11) return "сервер";
+    if (a >= 2 && a <= 4 && (b < 10 || b >= 20)) return "сервера";
+    return "серверов";
+}
+
 static void refresh_home(void)
 {
+    if (!win || !h_server) return;
     Profile *p = profile_active();
     const char *sel = S.selected && *S.selected ? S.selected : "auto";
     Server *s = profile_find_server(p, sel);
@@ -375,7 +418,7 @@ static void refresh_home(void)
         return;
     }
     gtk_label_set_text(GTK_LABEL(h_prof_name), p->name);
-    gint64 used = p->upload + p->download;
+    gint64 used = (p->upload > G_MAXINT64 - p->download) ? G_MAXINT64 : p->upload + p->download;
     if (p->total > 0) {
         g_autofree char *u = fmt_bytes(used), *t = fmt_bytes(p->total);
         g_autofree char *s2 = g_strdup_printf("%s %s %s", u, N_("из", "of"), t);
@@ -384,8 +427,9 @@ static void refresh_home(void)
         gtk_widget_show(h_prof_bar);
     } else {
         g_autofree char *u = fmt_bytes(used);
+        int sc = profile_server_count(p);
         g_autofree char *s2 = used ? g_strdup_printf("%s %s · %s", N_("использовано", "used"), u, N_("безлимит", "unlimited"))
-                                   : g_strdup_printf("%d %s", profile_server_count(p), N_("серверов", "servers"));
+                                   : g_strdup_printf("%d %s", sc, srv_word(sc));
         gtk_label_set_text(GTK_LABEL(h_prof_usage), s2);
         gtk_widget_hide(h_prof_bar);
     }
@@ -515,14 +559,23 @@ static void on_sort_ping(GtkButton *b, gpointer ud)
     Profile *p = profile_active();
     if (!p) return;
     GPtrArray *a = p->servers;
-    for (guint i = 1; i < a->len; i++)
-        for (guint j = i; j > 0; j--) {
-            Server *x = a->pdata[j - 1], *y = a->pdata[j];
-            int dx = x->separator ? -3 : (x->delay > 0 ? x->delay : 1 << 30);
-            int dy = y->separator ? -3 : (y->delay > 0 ? y->delay : 1 << 30);
-            if (dx <= dy) break;
-            a->pdata[j - 1] = y; a->pdata[j] = x;
+    /* sort within each contiguous non-separator section so header rows stay above their servers */
+    guint start = 0;
+    while (start < a->len) {
+        if (((Server *)a->pdata[start])->separator) { start++; continue; }
+        guint end = start + 1;
+        while (end < a->len && !((Server *)a->pdata[end])->separator) end++;
+        for (guint i = start + 1; i < end; i++) {
+            for (guint j = i; j > start; j--) {
+                Server *x = a->pdata[j - 1], *y = a->pdata[j];
+                int dx = x->delay > 0 ? x->delay : (1 << 30);
+                int dy = y->delay > 0 ? y->delay : (1 << 30);
+                if (dx <= dy) break;
+                a->pdata[j - 1] = y; a->pdata[j] = x;
+            }
         }
+        start = end;
+    }
     rebuild_proxies();
 }
 
@@ -563,7 +616,7 @@ static GtkWidget *server_row(const char *tag, const char *name, const char *sub,
 
 static void rebuild_proxies(void)
 {
-    if (!p_list) return;
+    if (!win || !p_list) return;
     GList *rows = gtk_container_get_children(GTK_CONTAINER(p_list));
     for (GList *l = rows; l; l = l->next) gtk_widget_destroy(l->data);
     g_list_free(rows);
@@ -574,10 +627,10 @@ static void rebuild_proxies(void)
     gtk_label_set_text(GTK_LABEL(p_title), title);
     if (!p) return;
 
-    g_autofree char *auto_sub = S.region && *S.region && S.auto_skip_region
+    g_autofree char *rflag = (S.region && *S.region && S.auto_skip_region) ? flag_emoji(S.region) : NULL;
+    g_autofree char *auto_sub = rflag
         ? g_strdup_printf(N_("лучший пинг, проверка каждые 2 мин · без серверов %s",
-                             "lowest ping, rechecked every 2 min · skips %s servers"),
-                          flag_emoji(S.region))
+                             "lowest ping, rechecked every 2 min · skips %s servers"), rflag)
         : g_strdup(N_("лучший пинг, проверка каждые 2 мин", "lowest ping, rechecked every 2 min"));
     gtk_container_add(GTK_CONTAINER(p_list), server_row("auto", N_("⚡ Авто", "⚡ Auto"), auto_sub, NULL));
     for (guint i = 0; i < p->servers->len; i++) {
@@ -627,37 +680,47 @@ static GtkWidget *page_proxies(void)
 
 static void on_profile_done(const char *id, const char *error, gpointer ud)
 {
+    if (!win) return;
     if (pr_add) gtk_widget_set_sensitive(pr_add, TRUE);
+    if (pr_entry) gtk_widget_set_sensitive(pr_entry, TRUE);
     if (error) {
         g_autofree char *m = g_strdup_printf("%s: %s", N_("Ошибка", "Error"), error);
         ui_toast(m);
         return;
     }
+    if (!id) return;
     if (ud && pr_entry) gtk_entry_set_text(GTK_ENTRY(pr_entry), "");
     Profile *p = profile_by_id(id);
-    g_autofree char *m = p ? g_strdup_printf("«%s»: %d %s", p->name, profile_server_count(p), N_("серверов", "servers"))
+    int sc = p ? profile_server_count(p) : 0;
+    g_autofree char *m = p ? g_strdup_printf("«%s»: %d %s", p->name, sc, srv_word(sc))
                            : g_strdup(N_("Готово", "Done"));
     ui_toast(m);
     rebuild_profiles();
     rebuild_proxies();
     refresh_home();
-    if (p && p == profile_active()) schedule_ping(1);
+    if (p && p == profile_active()) {
+        if (!ud) core_restart();
+        schedule_ping(1);
+    }
 }
 
 static void on_add_profile(GtkWidget *w, gpointer ud)
 {
-    const char *t = gtk_entry_get_text(GTK_ENTRY(pr_entry));
-    if (!t || !*t) {
+    if (!pr_add || !pr_entry || !gtk_widget_get_sensitive(pr_add)) return;
+    g_autofree char *stripped = g_strstrip(g_strdup(gtk_entry_get_text(GTK_ENTRY(pr_entry))));
+    if (!*stripped) {
         /* empty field: take the clipboard, like Hiddify's "add from clipboard" */
         GtkClipboard *cb = gtk_clipboard_get(GDK_SELECTION_CLIPBOARD);
         g_autofree char *clip = gtk_clipboard_wait_for_text(cb);
         if (!clip || !*g_strstrip(clip)) { ui_toast(N_("Вставьте ссылку на подписку или ключ", "Paste a subscription link or key")); return; }
         gtk_entry_set_text(GTK_ENTRY(pr_entry), clip);
-        t = gtk_entry_get_text(GTK_ENTRY(pr_entry));
+        g_free(stripped);
+        stripped = g_strdup(clip);
     }
     gtk_widget_set_sensitive(pr_add, FALSE);
+    gtk_widget_set_sensitive(pr_entry, FALSE);
     ui_toast(N_("Загружаю подписку…", "Fetching subscription…"));
-    profile_add_async(t, on_profile_done, GINT_TO_POINTER(1));
+    profile_add_async(stripped, on_profile_done, GINT_TO_POINTER(1));
 }
 
 static void on_use_profile(GtkButton *b, gpointer id)
@@ -667,6 +730,7 @@ static void on_use_profile(GtkButton *b, gpointer id)
     g_free(S.selected);
     S.selected = g_strdup("auto");
     settings_save();
+    core_cancel_pings();
     rebuild_profiles();
     rebuild_proxies();
     refresh_home();
@@ -682,25 +746,44 @@ static void on_update_profile(GtkButton *b, gpointer id)
     profile_update_async(p, on_profile_done, NULL);
 }
 
+static void on_delete_profile_resp(GtkDialog *d, gint r, gpointer ud)
+{
+    const char *id = g_object_get_data(G_OBJECT(d), "pid");
+    if (r == GTK_RESPONSE_OK && id) {
+        Profile *p = profile_by_id(id);
+        if (p) {
+            gboolean was_active = (p == profile_active());
+            if (was_active) {
+                g_free(S.selected);
+                S.selected = g_strdup("auto");
+            }
+            profile_delete(p);
+            if (was_active) {
+                core_cancel_restart();
+                if (core_state() != ST_OFF) core_stop();
+            }
+            rebuild_profiles();
+            rebuild_proxies();
+            refresh_home();
+        }
+    }
+    gtk_widget_destroy(GTK_WIDGET(d));
+}
+
 static void on_delete_profile(GtkButton *b, gpointer id)
 {
     Profile *p = profile_by_id(id);
-    if (!p) return;
-    GtkWidget *d = gtk_message_dialog_new(GTK_WINDOW(win), GTK_DIALOG_MODAL, GTK_MESSAGE_QUESTION,
-        GTK_BUTTONS_OK_CANCEL, N_("Удалить профиль «%s»?", "Delete profile “%s”?"), p->name);
-    int r = gtk_dialog_run(GTK_DIALOG(d));
-    gtk_widget_destroy(d);
-    if (r != GTK_RESPONSE_OK) return;
-    gboolean was_active = p == profile_active();
-    profile_delete(p);
-    if (was_active && core_state() != ST_OFF) core_stop();
-    rebuild_profiles();
-    rebuild_proxies();
-    refresh_home();
+    if (!p || !win) return;
+    GtkWidget *d = gtk_message_dialog_new(GTK_WINDOW(win), GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
+        GTK_MESSAGE_QUESTION, GTK_BUTTONS_OK_CANCEL, N_("Удалить профиль «%s»?", "Delete profile “%s”?"), p->name);
+    g_object_set_data_full(G_OBJECT(d), "pid", g_strdup(p->id), g_free);
+    g_signal_connect(d, "response", G_CALLBACK(on_delete_profile_resp), NULL);
+    gtk_widget_show_all(d);
 }
 
 static void rebuild_profiles(void)
 {
+    if (!win || !pr_list) return;
     GList *rows = gtk_container_get_children(GTK_CONTAINER(pr_list));
     for (GList *l = rows; l; l = l->next) gtk_widget_destroy(l->data);
     g_list_free(rows);
@@ -724,9 +807,11 @@ static void rebuild_profiles(void)
         gtk_box_pack_start(GTK_BOX(c), top, FALSE, FALSE, 0);
 
         GString *info = g_string_new(NULL);
-        g_string_append_printf(info, "%d %s", profile_server_count(p), N_("серверов", "servers"));
+        int sc = profile_server_count(p);
+        g_string_append_printf(info, "%d %s", sc, srv_word(sc));
+        gint64 used = (p->upload > G_MAXINT64 - p->download) ? G_MAXINT64 : p->upload + p->download;
         if (p->total > 0) {
-            g_autofree char *u = fmt_bytes(p->upload + p->download), *t = fmt_bytes(p->total);
+            g_autofree char *u = fmt_bytes(used), *t = fmt_bytes(p->total);
             g_string_append_printf(info, " · %s / %s", u, t);
         }
         if (p->updated) {
@@ -739,7 +824,7 @@ static void rebuild_profiles(void)
         if (p->total > 0) {
             GtkWidget *bar = gtk_progress_bar_new();
             gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(bar),
-                CLAMP((double)(p->upload + p->download) / p->total, 0, 1));
+                CLAMP((double)used / p->total, 0, 1));
             gtk_box_pack_start(GTK_BOX(c), bar, FALSE, FALSE, 2);
         }
         gtk_box_pack_start(GTK_BOX(pr_list), c, FALSE, FALSE, 0);
@@ -883,8 +968,36 @@ static void fill_themes(void)
     gtk_widget_show_all(st_themes);
 }
 
+static gboolean open_target_external(GtkWidget *ref, const char *target, gboolean is_file)
+{
+    GError *e = NULL;
+    GtkWidget *top = ref ? gtk_widget_get_toplevel(ref) : win;
+    GtkWindow *parent = (top && GTK_IS_WINDOW(top)) ? GTK_WINDOW(top) : NULL;
+    g_autofree char *uri = is_file ? g_filename_to_uri(target, NULL, NULL) : g_strdup(target);
+    if (uri && gtk_show_uri_on_window(parent, uri, GDK_CURRENT_TIME, &e)) return TRUE;
+    g_clear_error(&e);
+#ifdef G_OS_WIN32
+    g_autofree gunichar2 *wt = g_utf8_to_utf16(target, -1, NULL, NULL, NULL);
+    if (wt) {
+        SHELLEXECUTEINFOW sei = { 0 };
+        sei.cbSize = sizeof(sei);
+        sei.lpVerb = L"open";
+        sei.lpFile = (LPCWSTR)wt;
+        sei.nShow = SW_SHOWNORMAL;
+        if (ShellExecuteExW(&sei)) return TRUE;
+    }
+#else
+    const char *argv[] = { "xdg-open", target, NULL };
+    if (g_spawn_async(NULL, (char **)argv, NULL, G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL |
+                      G_SPAWN_STDERR_TO_DEV_NULL, NULL, NULL, NULL, &e)) return TRUE;
+    g_clear_error(&e);
+#endif
+    return FALSE;
+}
+
 static void on_themes_changed(void)
 {
+    if (!win) return;
     apply_theme();
     if (st_themes) fill_themes();
 }
@@ -892,8 +1005,8 @@ static void on_themes_changed(void)
 static void on_open_themes(GtkButton *b, gpointer ud)
 {
     g_autofree char *d = themes_dir();
-    g_autofree char *uri = g_filename_to_uri(d, NULL, NULL);
-    if (uri) g_app_info_launch_default_for_uri(uri, NULL, NULL);
+    if (!open_target_external(GTK_WIDGET(b), d, TRUE))
+        ui_toast(N_("Не удалось открыть папку тем", "Couldn't open the themes folder"));
 }
 
 static void on_mode(GtkComboBox *c, gpointer ud)
@@ -943,17 +1056,30 @@ static void on_bool(gboolean *field)
     if (field == &S.eco_fps && S.animations) vortex_set_animated(h_vortex, TRUE);   /* re-pick the clock */
 }
 
+static gboolean parse_port_text(const char *t, int *out)
+{
+    char *end = NULL;
+    long v = strtol(t, &end, 10);
+    if (!t[0] || !end || *end || v < 1024 || v > 65535) return FALSE;
+    *out = (int)v;
+    return TRUE;
+}
+
 /* port fields are plain entries: GtkSpinButton's +/- icons are SVGs, and
  * loading any image through gdk-pixbuf spawns glycin sandboxes (~40 MB) */
 static void on_port(GtkEntry *e, gpointer field)
 {
-    const char *t = gtk_entry_get_text(e);
-    char *end = NULL;
-    long v = strtol(t, &end, 10);
-    gboolean ok = t[0] && end && !*end && v >= 1024 && v <= 65535;
-    set_class(GTK_WIDGET(e), "error", !ok);
-    if (!ok || *(int *)field == v) return;
-    *(int *)field = (int)v;
+    (void)e; (void)field;
+    int p1 = 0, p2 = 0;
+    gboolean ok1 = st_port_e && parse_port_text(gtk_entry_get_text(GTK_ENTRY(st_port_e)), &p1);
+    gboolean ok2 = st_api_port_e && parse_port_text(gtk_entry_get_text(GTK_ENTRY(st_api_port_e)), &p2);
+    gboolean clash = ok1 && ok2 && p1 == p2;
+    if (st_port_e) set_class(st_port_e, "error", !ok1 || clash);
+    if (st_api_port_e) set_class(st_api_port_e, "error", !ok2 || clash);
+    if (!ok1 || !ok2 || clash) return;
+    if (S.port == p1 && S.api_port == p2) return;
+    S.port = p1;
+    S.api_port = p2;
     settings_save();
 }
 
@@ -1004,8 +1130,43 @@ static void refresh_sites_btn(void)
     gtk_button_set_label(GTK_BUTTON(st_sites_btn), t);
 }
 
+static void on_edit_sites_resp(GtkDialog *d, gint r, gpointer ud)
+{
+    GtkTextBuffer *buf = ud;
+    if (r == GTK_RESPONSE_OK && buf) {
+        GtkTextIter a, z;
+        gtk_text_buffer_get_bounds(buf, &a, &z);
+        g_autofree char *txt = gtk_text_buffer_get_text(buf, &a, &z, FALSE);
+        g_autoptr(GPtrArray) list = wl_direct_list(txt);
+        GString *joined = g_string_new(NULL);
+        for (guint i = 0; i < list->len; i++) {
+            if (i) g_string_append_c(joined, '\n');
+            g_string_append(joined, list->pdata[i]);
+        }
+        g_autofree char *norm = g_string_free(joined, FALSE);
+        if (g_strcmp0(norm, S.direct_sites ? S.direct_sites : "")) {
+            g_free(S.direct_sites);
+            S.direct_sites = g_strdup(norm);
+            settings_save();
+            core_restart();
+        }
+        if (!list->len)
+            ui_toast(N_("Список пуст — все сайты идут через VPN", "The list is empty — everything goes via the VPN"));
+        else if (core_state() == ST_ON)
+            ui_toast(N_("Ядро перезапускается", "Restarting the core"));
+        else {
+            g_autofree char *m = g_strdup_printf("%d %s — %s", list->len, sites_word(list->len),
+                                                 N_("применится при подключении", "applies on next connect"));
+            ui_toast(m);
+        }
+    }
+    gtk_widget_destroy(GTK_WIDGET(d));
+    if (win) refresh_sites_btn();
+}
+
 static void on_edit_sites(GtkButton *b, gpointer ud)
 {
+    if (!win) return;
     GtkWidget *d = gtk_dialog_new_with_buttons(
         N_("Свои сайты — мимо VPN", "Custom sites — bypass the VPN"),
         GTK_WINDOW(win), GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
@@ -1038,37 +1199,8 @@ static void on_edit_sites(GtkButton *b, gpointer ud)
     gtk_text_buffer_set_text(buf, S.direct_sites ? S.direct_sites : "", -1);
     gtk_container_add(GTK_CONTAINER(sw), tv);
     gtk_box_pack_start(GTK_BOX(content), sw, TRUE, TRUE, 0);
-    gtk_widget_show_all(content);
-
-    if (gtk_dialog_run(GTK_DIALOG(d)) == GTK_RESPONSE_OK) {
-        GtkTextIter a, z;
-        gtk_text_buffer_get_bounds(buf, &a, &z);
-        g_autofree char *txt = gtk_text_buffer_get_text(buf, &a, &z, FALSE);
-        g_autoptr(GPtrArray) list = wl_direct_list(txt);
-        GString *joined = g_string_new(NULL);
-        for (guint i = 0; i < list->len; i++) {
-            if (i) g_string_append_c(joined, '\n');
-            g_string_append(joined, list->pdata[i]);
-        }
-        g_autofree char *norm = g_string_free(joined, FALSE);
-        if (g_strcmp0(norm, S.direct_sites ? S.direct_sites : "")) {
-            g_free(S.direct_sites);
-            S.direct_sites = g_strdup(norm);
-            settings_save();
-            core_restart();
-        }
-        if (!list->len)
-            ui_toast(N_("Список пуст — все сайты идут через VPN", "The list is empty — everything goes via the VPN"));
-        else if (core_state() == ST_ON)
-            ui_toast(N_("Ядро перезапускается", "Restarting the core"));
-        else {
-            g_autofree char *m = g_strdup_printf("%d %s — %s", list->len, sites_word(list->len),
-                                                 N_("применится при подключении", "applies on next connect"));
-            ui_toast(m);
-        }
-    }
-    gtk_widget_destroy(d);
-    refresh_sites_btn();
+    gtk_widget_show_all(d);
+    g_signal_connect(d, "response", G_CALLBACK(on_edit_sites_resp), buf);
 }
 
 static GtkWidget *setting_row(const char *title, const char *hint, GtkWidget *ctl)
@@ -1223,7 +1355,8 @@ static GtkWidget *page_settings(void)
     gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(lang), "auto", N_("Системный", "System"));
     gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(lang), "ru", "Русский");
     gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(lang), "en", "English");
-    gtk_combo_box_set_active_id(GTK_COMBO_BOX(lang), S.lang);
+    if (!gtk_combo_box_set_active_id(GTK_COMBO_BOX(lang), S.lang))
+        gtk_combo_box_set_active_id(GTK_COMBO_BOX(lang), "auto");
     g_signal_connect(lang, "changed", G_CALLBACK(on_lang), NULL);
     gtk_box_pack_start(GTK_BOX(c), setting_row(N_("Язык", "Language"), NULL, lang), FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(box), c, FALSE, FALSE, 0);
@@ -1255,9 +1388,15 @@ static GtkWidget *page_settings(void)
     c = card();
     GtkWidget *rg = gtk_combo_box_text_new();
     gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(rg), "", N_("Выключено — всё через VPN", "Off — everything via VPN"));
+#ifdef G_OS_WIN32
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(rg), "ru", N_("[RU] Россия", "[RU] Russia"));
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(rg), "ir", N_("[IR] Иран", "[IR] Iran"));
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(rg), "cn", N_("[CN] Китай", "[CN] China"));
+#else
     gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(rg), "ru", N_("🇷🇺 Россия", "🇷🇺 Russia"));
     gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(rg), "ir", N_("🇮🇷 Иран", "🇮🇷 Iran"));
     gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(rg), "cn", N_("🇨🇳 Китай", "🇨🇳 China"));
+#endif
     gtk_combo_box_set_active_id(GTK_COMBO_BOX(rg), S.region);
     g_signal_connect(rg, "changed", G_CALLBACK(on_region), NULL);
     GtkWidget *rbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
@@ -1281,11 +1420,12 @@ static GtkWidget *page_settings(void)
     c = card();
     gtk_box_pack_start(GTK_BOX(c), setting_row(N_("Подключаться при запуске", "Connect on launch"), NULL, sw_for(&S.autoconnect)), FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(c), setting_row(N_("Запускаться свёрнутым в трей", "Start minimised to tray"), NULL, sw_for(&S.start_hidden)), FALSE, FALSE, 0);
-    GtkWidget *port = port_entry(&S.port);
+    st_port_e = port_entry(&S.port);
     gtk_box_pack_start(GTK_BOX(c), setting_row(N_("Порт прокси (HTTP + SOCKS5)", "Proxy port (HTTP + SOCKS5)"),
-        N_("Применится при следующем подключении.", "Applies on next connect."), port), FALSE, FALSE, 0);
-    GtkWidget *aport = port_entry(&S.api_port);
-    gtk_box_pack_start(GTK_BOX(c), setting_row(N_("Порт Clash API", "Clash API port"), NULL, aport), FALSE, FALSE, 0);
+        N_("Применится при следующем подключении.", "Applies on next connect."), st_port_e), FALSE, FALSE, 0);
+    st_api_port_e = port_entry(&S.api_port);
+    gtk_box_pack_start(GTK_BOX(c), setting_row(N_("Порт Clash API", "Clash API port"),
+        N_("Применится при следующем подключении.", "Applies on next connect."), st_api_port_e), FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(box), c, FALSE, FALSE, 0);
 
     gtk_container_add(GTK_CONTAINER(outer), box);
@@ -1296,17 +1436,7 @@ static GtkWidget *page_settings(void)
 
 static void on_open_url(GtkButton *b, gpointer url)
 {
-    GError *e = NULL;
-    GtkWidget *top = gtk_widget_get_toplevel(GTK_WIDGET(b));
-    if (gtk_show_uri_on_window(GTK_IS_WINDOW(top) ? GTK_WINDOW(top) : NULL, url, GDK_CURRENT_TIME, &e)) return;
-    g_clear_error(&e);
-#ifndef G_OS_WIN32
-    /* no default-handler registration (minimal WMs, broken portal): try xdg-open */
-    const char *argv[] = { "xdg-open", url, NULL };
-    if (g_spawn_async(NULL, (char **)argv, NULL, G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL |
-                      G_SPAWN_STDERR_TO_DEV_NULL, NULL, NULL, NULL, &e)) return;
-    g_clear_error(&e);
-#endif
+    if (open_target_external(GTK_WIDGET(b), url, FALSE)) return;
     /* last resort: put the link on the clipboard so it isn't lost */
     gtk_clipboard_set_text(gtk_clipboard_get(GDK_SELECTION_CLIPBOARD), url, -1);
     ui_toast(N_("Не удалось открыть браузер — ссылка скопирована", "Couldn't open a browser — link copied"));
@@ -1342,12 +1472,21 @@ static GtkWidget *page_about(void)
            "и будет проверять его каждые две минуты. Пинг до серверов обновляется сам.",
            "Add a subscription or a key and press the button — that's it. “Auto” picks the fastest server "
            "and re-checks it every two minutes. Server pings refresh on their own."),
+#ifdef G_OS_WIN32
+        N_("Режим TUN пропускает через VPN весь трафик системы. Сайты своей страны (банки, госуслуги, "
+           "местные сервисы) можно пустить напрямую. Интерфейс Wellide работает с правами обычного "
+           "пользователя и запрашивает права администратора только для службы TUN при подключении.",
+           "TUN mode sends all system traffic through the VPN. Sites of your own country (banks, "
+           "government, local services) can go direct. Wellide itself runs unprivileged and asks for "
+           "administrator rights only for the TUN core on connect."),
+#else
         N_("Режим TUN пропускает через VPN весь трафик системы. Сайты своей страны (банки, госуслуги, "
            "местные сервисы) можно пустить напрямую. Wellide не запускается с правами root: права на "
            "TUN получает только отдельная копия ядра.",
            "TUN mode sends all system traffic through the VPN. Sites of your own country (banks, "
            "government, local services) can go direct. Wellide never runs as root: only a separate copy "
            "of the core gets the TUN permission."),
+#endif
         N_("Wellide ничего не собирает и никуда не отправляет. Подписки и настройки хранятся только у вас "
            "на компьютере.",
            "Wellide collects nothing and sends nothing anywhere. Subscriptions and settings stay on your computer."),
@@ -1398,6 +1537,8 @@ static GtkWidget *page_about(void)
 
 static void show_window(void)
 {
+    if (!win) return;
+    gtk_window_deiconify(GTK_WINDOW(win));
     gtk_widget_show(win);
     gtk_window_present(GTK_WINDOW(win));
 }
@@ -1408,7 +1549,28 @@ static void show_window(void)
  * above see win == NULL. */
 static void on_window_destroy(GtkWidget *w, gpointer ud)
 {
+    (void)w; (void)ud;
     win = NULL;
+    themes_unwatch();
+    if (ping_timer) { g_source_remove(ping_timer); ping_timer = 0; }
+    if (toast_timer) { g_source_remove(toast_timer); toast_timer = 0; }
+    if (auto_update_timer) { g_source_remove(auto_update_timer); auto_update_timer = 0; }
+    if (css) {
+        GdkScreen *scr = gdk_screen_get_default();
+        if (scr) gtk_style_context_remove_provider_for_screen(scr, GTK_STYLE_PROVIDER(css));
+        g_clear_object(&css);
+    }
+    if (nav_btns) { g_hash_table_destroy(nav_btns); nav_btns = NULL; }
+    stack = toast_rev = toast_lbl = NULL;
+    h_vortex = h_status = h_err = h_server = h_ip = h_speed = h_total = h_graph = NULL;
+    h_prof_name = h_prof_usage = h_prof_bar = h_prof_exp = h_mode = brand_icon = NULL;
+    p_list = p_title = pr_list = pr_entry = pr_add = NULL;
+    log_buf = NULL;
+    st_tun_btn = st_tun_lbl = st_themes = st_sites_btn = st_port_e = st_api_port_e = NULL;
+#ifdef HAVE_APPINDICATOR
+    if (sni_watch) { g_bus_unwatch_name(sni_watch); sni_watch = 0; }
+    tray_toggle = NULL;
+#endif
     if (hold_taken) {
         hold_taken = FALSE;
         g_application_release(G_APPLICATION(app));
@@ -1417,20 +1579,28 @@ static void on_window_destroy(GtkWidget *w, gpointer ud)
 
 /* An icon object exists even when no desktop shell hosts it (bare WM,
  * GNOME without the extension). Hiding the window then would leave the
- * app unreachable, so ask the icon itself. */
+ * app unreachable, so ask the icon/session bus itself. */
 static gboolean tray_visible(void)
 {
     if (!have_tray || !tray) return FALSE;
 #ifdef HAVE_APPINDICATOR
-    return app_indicator_get_status(tray) != APP_INDICATOR_STATUS_PASSIVE;
+    return sni_present && app_indicator_get_status(tray) != APP_INDICATOR_STATUS_PASSIVE;
 #else
     return gtk_status_icon_is_embedded(tray);
 #endif
 }
 
+static void do_quit(void);
+
 static gboolean on_delete(GtkWidget *w, GdkEvent *e, gpointer ud)
 {
+    (void)w; (void)e; (void)ud;
     if (tray_visible()) { gtk_widget_hide(win); return TRUE; }  /* keep running in the tray */
+    if (core_state() != ST_OFF || sysproxy_pending()) {
+        gtk_widget_hide(win);
+        do_quit();
+        return TRUE;
+    }
     return FALSE;
 }
 
@@ -1453,7 +1623,10 @@ static gboolean quit_when_flushed(gpointer ud)
 static void do_quit(void)
 {
     if (quitting) return;
-    if (core_state() == ST_OFF) { g_application_quit(G_APPLICATION(app)); return; }
+    if (core_state() == ST_OFF && !sysproxy_pending()) {
+        g_application_quit(G_APPLICATION(app));
+        return;
+    }
     quitting = TRUE;
     core_cancel_restart();   /* a queued restart must not revive the core */
     core_stop();
@@ -1466,8 +1639,46 @@ static void on_tray_show(GtkMenuItem *i, gpointer ud) { show_window(); }
 static void on_tray_toggle(GtkMenuItem *i, gpointer ud) { on_connect(NULL, NULL); }
 static void on_tray_quit(GtkMenuItem *i, gpointer ud) { do_quit(); }
 
+static gboolean dbus_name_owned(GDBusConnection *bus, const char *name)
+{
+    if (!bus) return FALSE;
+    g_autoptr(GVariant) r = g_dbus_connection_call_sync(
+        bus, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+        "NameHasOwner", g_variant_new("(s)", name), G_VARIANT_TYPE("(b)"),
+        G_DBUS_CALL_FLAGS_NONE, 200, NULL, NULL);
+    gboolean owned = FALSE;
+    if (r) g_variant_get(r, "(b)", &owned);
+    return owned;
+}
+
+static void on_sni_appeared(GDBusConnection *c, const char *name, const char *owner, gpointer ud)
+{
+    (void)c; (void)name; (void)owner; (void)ud;
+    sni_present = TRUE;
+}
+
+static void on_sni_vanished(GDBusConnection *c, const char *name, gpointer ud)
+{
+    (void)c; (void)name; (void)ud;
+    GDBusConnection *bus = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, NULL);
+    sni_present = dbus_name_owned(bus, "org.kde.StatusNotifierWatcher") ||
+                  dbus_name_owned(bus, "org.ayatana.StatusNotifierWatcher");
+    g_clear_object(&bus);
+}
+
 static void build_tray(void)
 {
+    if (tray) return;
+    GDBusConnection *bus = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, NULL);
+    sni_present = dbus_name_owned(bus, "org.kde.StatusNotifierWatcher") ||
+                  dbus_name_owned(bus, "org.ayatana.StatusNotifierWatcher");
+    g_clear_object(&bus);
+    if (!sni_watch) {
+        sni_watch = g_bus_watch_name(G_BUS_TYPE_SESSION, "org.kde.StatusNotifierWatcher",
+                                     G_BUS_NAME_WATCHER_FLAGS_NONE,
+                                     on_sni_appeared, on_sni_vanished, NULL, NULL);
+    }
+
     tray = app_indicator_new("wellide", tray_icon(FALSE), APP_INDICATOR_CATEGORY_COMMUNICATIONS);
     app_indicator_set_status(tray, APP_INDICATOR_STATUS_ACTIVE);
     app_indicator_set_title(tray, "Wellide");
@@ -1489,33 +1700,54 @@ static void build_tray(void)
 }
 #else
 /* Windows / no appindicator: classic status icon (native tray on Windows) */
+static void on_si_open(GtkMenuItem *i, gpointer ud) { (void)i; (void)ud; show_window(); }
+static void on_si_toggle(GtkMenuItem *i, gpointer ud) { (void)i; (void)ud; on_connect(NULL, NULL); }
+static void on_si_quit(GtkMenuItem *i, gpointer ud) { (void)i; (void)ud; do_quit(); }
+
 static void on_si_activate(GtkStatusIcon *si, gpointer ud)
 {
-    if (gtk_widget_get_visible(win)) gtk_widget_hide(win); else show_window();
+    (void)si; (void)ud;
+    if (!win) return;
+    if (gtk_widget_get_visible(win) && gtk_window_is_active(GTK_WINDOW(win)))
+        gtk_widget_hide(win);
+    else
+        show_window();
 }
 
 static void on_si_menu(GtkStatusIcon *si, guint button, guint time, gpointer ud)
 {
-    GtkWidget *m = gtk_menu_new();
-    GtkWidget *t = gtk_menu_item_new_with_label(core_state() == ST_ON ? N_("Отключиться", "Disconnect") : N_("Подключиться", "Connect"));
-    g_signal_connect_swapped(t, "activate", G_CALLBACK(on_connect), NULL);
-    GtkWidget *q = gtk_menu_item_new_with_label(N_("Выход", "Quit"));
-    g_signal_connect_swapped(q, "activate", G_CALLBACK(do_quit), NULL);
-    gtk_menu_shell_append(GTK_MENU_SHELL(m), t);
-    gtk_menu_shell_append(GTK_MENU_SHELL(m), q);
-    gtk_widget_show_all(m);
-    gtk_menu_popup_at_pointer(GTK_MENU(m), NULL);
+    (void)ud;
+    if (!si_menu) return;
+    GdkEvent *ev = gtk_get_current_event();
+    if (ev) {
+        gtk_menu_popup_at_pointer(GTK_MENU(si_menu), ev);
+        gdk_event_free(ev);
+    } else {
+        gtk_menu_popup(GTK_MENU(si_menu), NULL, NULL, gtk_status_icon_position_menu, si, button, time);
+    }
 }
 
 static void build_tray(void)
 {
-    const Theme *th = theme_current();
-    cairo_surface_t *cs = vortex_icon_surface(16, 2, "#6a4a7a", th->c[TC_GLOW]);
-    g_autoptr(GdkPixbuf) pb = gdk_pixbuf_get_from_surface(cs, 0, 0, 32, 32);
-    cairo_surface_destroy(cs);
+    if (tray) return;
+    g_autoptr(GdkPixbuf) pb = tray_pixbuf(core_state() == ST_ON);
     tray = gtk_status_icon_new_from_pixbuf(pb);
     if (!tray) return;   /* nothing can host it: closing the window must quit */
-    gtk_status_icon_set_tooltip_text(tray, "Wellide");
+    si_menu = gtk_menu_new();
+    g_object_ref_sink(si_menu);
+    GtkWidget *o = gtk_menu_item_new_with_label(N_("Открыть Wellide", "Open Wellide"));
+    g_signal_connect(o, "activate", G_CALLBACK(on_si_open), NULL);
+    si_toggle = gtk_menu_item_new_with_label(
+        core_state() == ST_ON ? N_("Отключиться", "Disconnect") : N_("Подключиться", "Connect"));
+    g_signal_connect(si_toggle, "activate", G_CALLBACK(on_si_toggle), NULL);
+    GtkWidget *q = gtk_menu_item_new_with_label(N_("Выход", "Quit"));
+    g_signal_connect(q, "activate", G_CALLBACK(on_si_quit), NULL);
+    gtk_menu_shell_append(GTK_MENU_SHELL(si_menu), o);
+    gtk_menu_shell_append(GTK_MENU_SHELL(si_menu), si_toggle);
+    gtk_menu_shell_append(GTK_MENU_SHELL(si_menu), gtk_separator_menu_item_new());
+    gtk_menu_shell_append(GTK_MENU_SHELL(si_menu), q);
+    gtk_widget_show_all(si_menu);
+    gtk_status_icon_set_tooltip_text(tray, N_("Wellide — ВЫКЛ", "Wellide — OFF"));
     g_signal_connect(tray, "activate", G_CALLBACK(on_si_activate), NULL);
     g_signal_connect(tray, "popup-menu", G_CALLBACK(on_si_menu), NULL);
     have_tray = TRUE;
@@ -1554,17 +1786,23 @@ static gboolean auto_update(gpointer ud)
 
 static void on_activate(GtkApplication *a, gpointer ud)
 {
-    if (win) { show_window(); return; }
+    (void)ud;
+    if (win) {
+        if (!cli_hidden) show_window();
+        cli_hidden = FALSE;
+        return;
+    }
 
-    css = gtk_css_provider_new();
-    gtk_style_context_add_provider_for_screen(gdk_screen_get_default(), GTK_STYLE_PROVIDER(css),
-                                              GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
-    nav_btns = g_hash_table_new(g_str_hash, g_str_equal);
+    if (!css) {
+        css = gtk_css_provider_new();
+        gtk_style_context_add_provider_for_screen(gdk_screen_get_default(), GTK_STYLE_PROVIDER(css),
+                                                  GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    }
+    if (!nav_btns) nav_btns = g_hash_table_new(g_str_hash, g_str_equal);
 
     win = gtk_application_window_new(a);
     gtk_window_set_title(GTK_WINDOW(win), "Wellide");
     gtk_window_set_default_size(GTK_WINDOW(win), 880, 640);
-    /* panel icon: the installed "wellide" icon, matched via the .desktop file */
     /* The panel takes the icon from the .desktop file (matched by
      * WM_CLASS); the window icon itself is drawn with cairo so GTK does
      * not load PNGs through gdk-pixbuf's sandboxed glycin helpers. */
@@ -1574,11 +1812,14 @@ static void on_activate(GtkApplication *a, gpointer ud)
         for (guint i = 0; i < G_N_ELEMENTS(sizes); i++) {
             int px = sizes[i] / 16;
             cairo_surface_t *cs = vortex_icon_surface(16, px, "#6a4a7a", "#ca31cc");
-            icons = g_list_append(icons, gdk_pixbuf_get_from_surface(cs, 0, 0, sizes[i], sizes[i]));
+            GdkPixbuf *pb = gdk_pixbuf_get_from_surface(cs, 0, 0, sizes[i], sizes[i]);
             cairo_surface_destroy(cs);
+            if (pb) icons = g_list_append(icons, pb);
         }
-        gtk_window_set_icon_list(GTK_WINDOW(win), icons);
-        g_list_free_full(icons, g_object_unref);
+        if (icons) {
+            gtk_window_set_icon_list(GTK_WINDOW(win), icons);
+            g_list_free_full(icons, g_object_unref);
+        }
     }
     g_signal_connect(win, "delete-event", G_CALLBACK(on_delete), NULL);
     g_signal_connect(win, "destroy", G_CALLBACK(on_window_destroy), NULL);
@@ -1644,54 +1885,43 @@ static void on_activate(GtkApplication *a, gpointer ud)
     go(PROFILES->len ? "home" : "profiles");
 
     gtk_widget_show_all(overlay);
-    if (!(S.start_hidden && have_tray)) show_window();
-    g_application_hold(G_APPLICATION(a));
-    hold_taken = TRUE;
+    if (!((S.start_hidden || cli_hidden) && tray_visible())) show_window();
+    cli_hidden = FALSE;
+    if (!hold_taken) {
+        g_application_hold(G_APPLICATION(a));
+        hold_taken = TRUE;
+    }
 
     rules_update_async(FALSE);
     auto_update(NULL);
-    g_timeout_add_seconds(1800, auto_update, NULL);
+    if (!auto_update_timer) auto_update_timer = g_timeout_add_seconds(1800, auto_update, NULL);
     schedule_ping(1);
-    if (S.autoconnect && PROFILES->len) core_start();
+    if (S.autoconnect && PROFILES->len && core_state() == ST_OFF) core_start();
 }
 
 /* CLI control, forwarded to the primary instance by GApplication */
 static int on_command_line(GApplication *a, GApplicationCommandLine *cl, gpointer ud)
 {
+    (void)ud;
     int argc;
     g_auto(GStrv) argv = g_application_command_line_get_arguments(cl, &argc);
-    gboolean ui_only = TRUE;
+    gboolean want_hidden = FALSE;
+    gboolean has_action = FALSE;
+
     for (int i = 1; i < argc; i++) {
         const char *o = argv[i];
-        if (!strcmp(o, "--import") && i + 1 < argc) {
-            if (!win) on_activate(GTK_APPLICATION(a), NULL);
-            profile_add_async(argv[++i], on_profile_done, NULL);
-            ui_only = FALSE;
-        } else if (g_str_has_prefix(o, "wellide://import/")) {
-            /* deep link: wellide://import/<url-encoded subscription> */
-            if (!win) on_activate(GTK_APPLICATION(a), NULL);
-            g_autofree char *u = g_uri_unescape_string(o + 17, NULL);
-            if (u) profile_add_async(u, on_profile_done, NULL);
-            ui_only = FALSE;
-        } else if (!strcmp(o, "--connect")) {
-            if (!win) on_activate(GTK_APPLICATION(a), NULL);
-            if (core_state() == ST_OFF) core_start();
-            ui_only = FALSE;
-        } else if (!strcmp(o, "--disconnect")) {
-            if (win && core_state() != ST_OFF) core_stop();
-            ui_only = FALSE;
-        } else if (!strcmp(o, "--toggle")) {
-            if (!win) on_activate(GTK_APPLICATION(a), NULL);
-            on_connect(NULL, NULL);
-            ui_only = FALSE;
-        } else if (!strcmp(o, "--quit")) {
-            if (win) do_quit(); else g_application_quit(a);
+        if (!strcmp(o, "--hidden")) want_hidden = TRUE;
+        else if (!strcmp(o, "--version")) {
+            g_application_command_line_print(cl, "wellide %s\n", WL_VERSION);
+            return 0;
+        } else if (!strcmp(o, "--help") || !strcmp(o, "-h")) {
+            g_application_command_line_print(cl,
+                "wellide [--hidden] [--import URL] [--connect|--disconnect|--toggle] [--status] [--quit] [--version]\n");
             return 0;
         } else if (!strcmp(o, "--status")) {
             CoreState st = core_state();
             Profile *p = profile_active();
             g_autofree char *err = g_strdup(core_last_error());
-            /* one line, so scripts can keep splitting on tabs */
             for (char *q = err; q && *q; q++)
                 if (*q == '\n' || *q == '\r' || *q == '\t') *q = ' ';
             if (err) g_strstrip(err);
@@ -1699,34 +1929,56 @@ static int on_command_line(GApplication *a, GApplicationCommandLine *cl, gpointe
                 st == ST_ON ? "on" : st == ST_OFF ? "off" : "busy",
                 p ? p->name : "-", S.selected ? S.selected : "auto",
                 err && *err ? err : "-");
-            /* print and leave: bringing the window up here would autoconnect
-             * and never exit when no other instance is running */
             return 0;
-        } else if (!strcmp(o, "--hidden")) {
-            S.start_hidden = TRUE;
-        } else if (!strcmp(o, "--version")) {
-            g_application_command_line_print(cl, "wellide %s\n", WL_VERSION);
-            return 0;
-        } else if (!strcmp(o, "--help") || !strcmp(o, "-h")) {
-            g_application_command_line_print(cl,
-                "wellide [--hidden] [--import URL] [--connect|--disconnect|--toggle] [--status] [--quit] [--version]\n");
+        } else if (!strcmp(o, "--quit")) {
+            if (win) do_quit(); else g_application_quit(a);
             return 0;
         }
     }
-    if (ui_only || !win) on_activate(GTK_APPLICATION(a), NULL);
+
+    cli_hidden = want_hidden;
+    for (int i = 1; i < argc; i++) {
+        const char *o = argv[i];
+        if (!strcmp(o, "--import") && i + 1 < argc) {
+            if (!win) on_activate(GTK_APPLICATION(a), NULL);
+            profile_add_async(argv[++i], on_profile_done, NULL);
+            has_action = TRUE;
+        } else if (g_str_has_prefix(o, "wellide://import/")) {
+            /* deep link: wellide://import/<url-encoded subscription> */
+            if (!win) on_activate(GTK_APPLICATION(a), NULL);
+            g_autofree char *u = g_uri_unescape_string(o + 17, NULL);
+            if (u) profile_add_async(u, on_profile_done, NULL);
+            has_action = TRUE;
+        } else if (!strcmp(o, "--connect")) {
+            if (!win) on_activate(GTK_APPLICATION(a), NULL);
+            if (core_state() == ST_OFF) core_start();
+            has_action = TRUE;
+        } else if (!strcmp(o, "--disconnect")) {
+            if (win && core_state() != ST_OFF) core_stop();
+            return 0;
+        } else if (!strcmp(o, "--toggle")) {
+            if (!win) on_activate(GTK_APPLICATION(a), NULL);
+            on_connect(NULL, NULL);
+            has_action = TRUE;
+        }
+    }
+    if (!has_action) on_activate(GTK_APPLICATION(a), NULL);
     return 0;
 }
 
 static void on_shutdown(GApplication *a, gpointer ud)
 {
+    (void)a; (void)ud;
     /* last line of defence: never leave the desktop pointing at a dead proxy */
     sysproxy_disable();
+    sysproxy_flush();
 }
 
 /* "startup" runs only in the primary instance; remote invocations
  * (wellide --status etc.) must not touch state */
 static void on_startup(GApplication *a, gpointer ud)
 {
+    (void)a; (void)ud;
     if (S.sysproxy_set) sysproxy_disable();   /* previous run crashed */
     HTTP = soup_session_new_with_options("timeout", 30, NULL);
     profiles_load();
@@ -1739,12 +1991,54 @@ static void on_startup(GApplication *a, gpointer ud)
 
 static G_GNUC_UNUSED gboolean on_signal(gpointer ud)
 {
+    (void)ud;
     do_quit();
     return G_SOURCE_CONTINUE;
 }
 
+#ifdef G_OS_WIN32
+static void win_attach_console(void)
+{
+    if (AttachConsole(ATTACH_PARENT_PROCESS)) {
+        freopen("CONOUT$", "w", stdout);
+        freopen("CONOUT$", "w", stderr);
+    }
+}
+
+static void win_init_ca_env(void)
+{
+    if (g_getenv("SSL_CERT_FILE")) return;
+    g_autofree char *prefix = g_win32_get_package_installation_directory_of_module(NULL);
+    if (!prefix) return;
+    const char *rel[] = {
+        "etc\\ssl\\certs\\ca-bundle.crt",
+        "etc\\ssl\\cert.pem",
+        NULL
+    };
+    for (int i = 0; rel[i]; i++) {
+        g_autofree char *p = g_build_filename(prefix, rel[i], NULL);
+        if (g_file_test(p, G_FILE_TEST_EXISTS)) {
+            g_setenv("SSL_CERT_FILE", p, FALSE);
+            return;
+        }
+    }
+}
+#endif
+
 int main(int argc, char **argv)
 {
+#ifdef G_OS_WIN32
+    if (argc >= 2 && !strcmp(argv[1], "--tun-helper"))
+        return wl_win_tun_helper_main(argc, argv);
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--version") || !strcmp(argv[i], "--help") ||
+            !strcmp(argv[i], "-h") || !strcmp(argv[i], "--status")) {
+            win_attach_console();
+            break;
+        }
+    }
+    win_init_ca_env();
+#endif
     /* answered before GTK starts, so it works without a display (CI, ssh) */
     for (int i = 1; i < argc; i++)
         if (!strcmp(argv[i], "--version")) { printf("wellide " WL_VERSION "\n"); return 0; }

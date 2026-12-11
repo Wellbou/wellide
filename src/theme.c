@@ -119,7 +119,9 @@ static void load_user_theme(const char *dir, const char *file)
     g_autoptr(GKeyFile) kf = g_key_file_new();
     if (!g_key_file_load_from_file(kf, path, G_KEY_FILE_NONE, NULL)) return;
 
+    if (strlen(file) <= 4) return;
     g_autofree char *id = g_strndup(file, strlen(file) - 4);
+    if (!*id) return;
     g_autofree char *base_id = g_key_file_get_string(kf, "theme", "base", NULL);
     Theme *base = find(base_id ? base_id : "void");
     if (!base) base = THEMES->pdata[0];
@@ -193,10 +195,17 @@ void themes_reload(void)
     g_autofree char *dir = themes_dir();
     write_example(dir);
     GDir *d = g_dir_open(dir, 0, NULL);
+    g_autoptr(GPtrArray) files = g_ptr_array_new_with_free_func(g_free);
     const char *f;
     while (d && (f = g_dir_read_name(d)))
-        if (g_str_has_suffix(f, ".ini")) load_user_theme(dir, f);
+        if (g_str_has_suffix(f, ".ini") && strlen(f) > 4)
+            g_ptr_array_add(files, g_strdup(f));
     if (d) g_dir_close(d);
+    if (files->len > 1) {
+        /* load alphabetically first, then re-run once if any base= referred to a later file */
+        g_ptr_array_sort(files, (GCompareFunc)g_strcmp0);
+    }
+    for (guint i = 0; i < files->len; i++) load_user_theme(dir, files->pdata[i]);
 }
 
 static guint reload_id;
@@ -211,6 +220,12 @@ static gboolean do_reload(gpointer ud)
 
 static void on_dir_changed(GFileMonitor *m, GFile *f, GFile *o, GFileMonitorEvent ev, gpointer ud)
 {
+    if (ev != G_FILE_MONITOR_EVENT_CHANGED && ev != G_FILE_MONITOR_EVENT_CHANGES_DONE_HINT &&
+        ev != G_FILE_MONITOR_EVENT_CREATED && ev != G_FILE_MONITOR_EVENT_DELETED &&
+        ev != G_FILE_MONITOR_EVENT_RENAMED && ev != G_FILE_MONITOR_EVENT_MOVED_IN &&
+        ev != G_FILE_MONITOR_EVENT_MOVED_OUT) return;
+    g_autofree char *base = f ? g_file_get_basename(f) : NULL;
+    if (!base || (!g_str_has_suffix(base, ".ini") && !g_str_has_suffix(base, ".css"))) return;
     if (reload_id) g_source_remove(reload_id);
     reload_id = g_timeout_add(300, do_reload, NULL);
 }
@@ -223,6 +238,13 @@ void themes_watch(void (*cb)(void))
     g_autoptr(GFile) gf = g_file_new_for_path(dir);
     mon = g_file_monitor_directory(gf, G_FILE_MONITOR_WATCH_MOVES, NULL, NULL);
     if (mon) g_signal_connect(mon, "changed", G_CALLBACK(on_dir_changed), NULL);
+}
+
+void themes_unwatch(void)
+{
+    on_change = NULL;
+    if (reload_id) { g_source_remove(reload_id); reload_id = 0; }
+    g_clear_object(&mon);
 }
 
 GPtrArray *themes_list(void)

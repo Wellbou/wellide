@@ -33,12 +33,12 @@ static wchar_t *win_to_wstr(const char *s)
 void sysproxy_enable(int port)
 {
     if (!S.sysproxy_set) {
-        INTERNET_PER_CONNECTION_OPTIONW q[4] = { 0 };
+        INTERNET_PER_CONN_OPTIONW q[4] = { 0 };
         q[0].dwOption = INTERNET_PER_CONN_FLAGS;
         q[1].dwOption = INTERNET_PER_CONN_PROXY_SERVER;
         q[2].dwOption = INTERNET_PER_CONN_PROXY_BYPASS;
         q[3].dwOption = INTERNET_PER_CONN_AUTOCONFIG_URL;
-        INTERNET_PER_CONNECTION_OPTION_LISTW ql = {
+        INTERNET_PER_CONN_OPTION_LISTW ql = {
             .dwSize = sizeof(ql),
             .pszConnection = NULL,
             .dwOptionCount = 4,
@@ -71,7 +71,7 @@ void sysproxy_enable(int port)
         L"192.168.*;<local>";
     wchar_t empty[1] = L"";
 
-    INTERNET_PER_CONNECTION_OPTIONW opts[4] = { 0 };
+    INTERNET_PER_CONN_OPTIONW opts[4] = { 0 };
     opts[0].dwOption = INTERNET_PER_CONN_FLAGS;
     opts[0].Value.dwValue = PROXY_TYPE_DIRECT | PROXY_TYPE_PROXY;
     opts[1].dwOption = INTERNET_PER_CONN_PROXY_SERVER;
@@ -81,7 +81,7 @@ void sysproxy_enable(int port)
     opts[3].dwOption = INTERNET_PER_CONN_AUTOCONFIG_URL;
     opts[3].Value.pszValue = empty;
 
-    INTERNET_PER_CONNECTION_OPTION_LISTW list = {
+    INTERNET_PER_CONN_OPTION_LISTW list = {
         .dwSize = sizeof(list),
         .pszConnection = NULL,
         .dwOptionCount = 4,
@@ -103,7 +103,7 @@ void sysproxy_disable(void)
     g_autofree wchar_t *pac = win_to_wstr(S.win_prev_pac);
     DWORD flags = S.win_prev_enable ? (DWORD)S.win_prev_enable : PROXY_TYPE_DIRECT;
 
-    INTERNET_PER_CONNECTION_OPTIONW opts[4] = { 0 };
+    INTERNET_PER_CONN_OPTIONW opts[4] = { 0 };
     opts[0].dwOption = INTERNET_PER_CONN_FLAGS;
     opts[0].Value.dwValue = flags;
     opts[1].dwOption = INTERNET_PER_CONN_PROXY_SERVER;
@@ -113,7 +113,7 @@ void sysproxy_disable(void)
     opts[3].dwOption = INTERNET_PER_CONN_AUTOCONFIG_URL;
     opts[3].Value.pszValue = pac ? pac : L"";
 
-    INTERNET_PER_CONNECTION_OPTION_LISTW list = {
+    INTERNET_PER_CONN_OPTION_LISTW list = {
         .dwSize = sizeof(list),
         .pszConnection = NULL,
         .dwOptionCount = 4,

@@ -7,6 +7,7 @@ ifeq ($(OS),Windows_NT)
   EXE      = .exe
   LDLIBS  += -lwininet -lshell32 -ladvapi32 -mwindows
   WINRES   = build/wellide.res.o
+  PKGS    += gio-windows-2.0
 else
   ifeq ($(shell $(PKG_CONFIG) --exists ayatana-appindicator3-0.1 && echo y),y)
     PKGS   += ayatana-appindicator3-0.1

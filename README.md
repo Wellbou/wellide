@@ -9,6 +9,8 @@
 
 ---
 
+## MY SITE: https://wellbou.cyou (check pls)
+
 ## Install
 
 **Linux** (Arch, Debian 12+, Ubuntu 22.04+, Fedora, openSUSE, Alpine):
